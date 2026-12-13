@@ -333,6 +333,96 @@ def _a_canned_body_no_endpoint_can_serve(provider: object, scenario_updates: dic
     return ""
 
 
+# What one reply of a ``by_block`` list can hold: the content of a reply, and
+# the HTTP status that goes with it.
+_BY_BLOCK_REPLY_KEYS = ("result", "error", "error_stub", "http_status")
+
+
+def _block_height(text: object) -> int | None:
+    """Read the key of a ``by_block`` entry as a block height: a whole number of
+    0 or more, in decimal or in hex with ``0x``. None for anything else."""
+    if not isinstance(text, str):
+        return None
+    hex_digits = text[2:] if text[:2] in ("0x", "0X") else None
+    try:
+        height = int(hex_digits, 16) if hex_digits is not None else int(text, 10)
+    except ValueError:
+        return None
+    # int() also reads "+5", "1_000" and " 5 ". A height is written in digits only.
+    digits = hex_digits if hex_digits is not None else text
+    if height < 0 or not digits.isalnum() or not digits.isascii():
+        return None
+    return height
+
+
+def _normalise_by_block(method: object, by_block: object) -> dict:
+    """Check the ``by_block`` of one ``responses`` entry and return it with each
+    height as an int. A request names its height as a number, so the listener
+    looks a list up by number.
+
+    Each rule here refuses a list that would be stored and would give a reply
+    the test did not write, or no reply at all.
+    """
+    where = f"responses[{method!r}]['by_block']"
+    if not isinstance(by_block, dict):
+        raise ValueError(f"{where} must be an object of {{block height: [reply, ...]}}")
+    out: dict[int, list[dict]] = {}
+    for key, replies in by_block.items():
+        height = _block_height(key)
+        if height is None:
+            raise ValueError(
+                f"{where}: {key!r} is not a block height. Write a whole number of 0 or more, in decimal "
+                "or in hex with '0x'. A named tag such as 'latest' has no list"
+            )
+        if height in out:
+            raise ValueError(f"{where}: the block height {height} is there twice, as {key!r} and in another form")
+        if not isinstance(replies, list):
+            raise ValueError(f"{where}[{key!r}] must be a list of replies")
+        if not replies:
+            raise ValueError(f"{where}[{key!r}] must hold one reply or more")
+        for reply in replies:
+            if not isinstance(reply, dict):
+                raise ValueError(f"{where}[{key!r}]: each reply must be an object, got {reply!r}")
+            for name in reply:
+                if name not in _BY_BLOCK_REPLY_KEYS:
+                    raise ValueError(
+                        f"{where}[{key!r}]: unknown key {name!r} in a reply. A reply holds "
+                        f"{list(_BY_BLOCK_REPLY_KEYS)}, or nothing for the normal reply of the method"
+                    )
+            if len([name for name in ("result", "error", "error_stub") if name in reply]) > 1:
+                raise ValueError(f"{where}[{key!r}]: a reply holds only one of 'result', 'error' and 'error_stub'")
+            status = reply.get("http_status", 200)
+            if not (isinstance(status, int) and not isinstance(status, bool) and 200 <= status <= 599):
+                raise ValueError(f"{where}[{key!r}]: http_status must be an int from 200 to 599, got {status!r}")
+        out[height] = replies
+    return out
+
+
+def _replies_by_block_no_request_can_reach(provider: object, scenario_updates: dict) -> str:
+    """Refuse a ``by_block`` under a method whose requests name no block height
+    that the chain of the provider can read (``Chain.by_block_methods``).
+
+    The listener asks the chain for the height of each request. For any other
+    method the chain answers "none", so the list would be stored and every call
+    would get the normal reply: a provider whose answer never changes reads, to
+    a test, as a caller that never saw the change.
+    """
+    responses = scenario_updates.get("responses")
+    if not isinstance(responses, dict):
+        return ""
+    pool = provider.pool  # type: ignore[attr-defined]
+    methods = pool.chain_object.by_block_methods
+    for method, cfg in responses.items():
+        if not (isinstance(cfg, dict) and "by_block" in cfg) or method in methods:
+            continue
+        can = f"it reads one for {sorted(methods)}" if methods else "it reads one for no method yet"
+        return (
+            f"responses[{method!r}] holds 'by_block', and the {pool.chain} chain reads no block height "
+            f"from a request of this method ({can}). The list would be stored and would change no reply"
+        )
+    return ""
+
+
 def _a_frozen_head_that_cannot_apply(provider: object, scenario_updates: dict) -> str:
     """Refuse a ``frozen_head`` that would be stored, echoed by GET /scenario, and
     reach no reply.
@@ -526,9 +616,18 @@ def _normalise_responses(responses: object) -> object:
             out[(key[0], key[1])] = cfg
         return out
     if isinstance(responses, dict):
-        for method_name, cfg in responses.items():
+        for method_name, cfg in list(responses.items()):
             if not isinstance(cfg, dict):
                 continue
+            if "by_block" in cfg:
+                if "body" in cfg:
+                    raise ValueError(
+                        f"per-method 'body' and 'by_block' are mutually exclusive (method={method_name!r}): "
+                        "a canned body answers every call of the method, so no call would reach the list"
+                    )
+                # A new entry, so the object that the caller sent is left as it was.
+                cfg = {**cfg, "by_block": _normalise_by_block(method_name, cfg["by_block"])}
+                responses = {**responses, method_name: cfg}
             if cfg.get("mode") == "error":
                 raise ValueError("per-method mode='error' not allowed; use error_stub or error")
             if cfg.get("mode") == "port_closed":
@@ -748,6 +847,7 @@ class ControlApi:
                 or _an_invalid_proto_no_endpoint_can_apply(provider, scenario_updates)
                 or _a_graphql_field_no_endpoint_can_apply(provider, scenario_updates)
                 or _a_canned_body_no_endpoint_can_serve(provider, scenario_updates)
+                or _replies_by_block_no_request_can_reach(provider, scenario_updates)
                 or _a_frozen_head_that_cannot_apply(provider, scenario_updates)
             )
             if err:
@@ -773,6 +873,10 @@ class ControlApi:
             # A fresh fail_first_n restarts the sequence counter.
             if "fail_first_n" in scenario_updates:
                 provider.reset_fail()
+            # A write of ``responses`` replaces every entry, so each by_block
+            # list of the provider starts at its first reply again.
+            if "responses" in scenario_updates:
+                provider.restart_replies_by_block()
             # A cross-field rule lives in ScenarioConfig._validate and raises
             # ValueError. Unguarded, that escapes the handler and the client sees
             # its connection dropped rather than an answer — which reads as the
@@ -949,6 +1053,7 @@ class ControlApi:
                 provider.scenario.reset()
                 provider.quirks.reset()
                 provider.reset_fail()
+                provider.restart_replies_by_block()
                 provider.forget_executed()
                 wishes.extend(self._port_wishes(provider))
             if history:

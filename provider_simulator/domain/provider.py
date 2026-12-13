@@ -116,6 +116,11 @@ class Provider:
     # changes a fault in the middle of a read-after-write scenario keeps what ran.
     _executed: "OrderedDict[str, float]" = field(default_factory=OrderedDict, init=False, repr=False)
     _executed_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    # How many replies each ``by_block`` list of this provider has given:
+    # (the key of the ``responses`` entry, the block height) -> the count. A
+    # write of ``responses`` and a scenario reset empty it.
+    _replies_given: dict[tuple[object, int], int] = field(default_factory=dict, init=False, repr=False)
+    _replies_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
     def key(self) -> str:
@@ -136,6 +141,20 @@ class Provider:
         """Reset the fail_first_n counter (a fresh fail_first_n scenario / reset)."""
         with self._fail_lock:
             self._fail_count = 0
+
+    def take_reply_by_block(self, key: object, block: int) -> int:
+        """Take the next reply of one ``by_block`` list: return how many replies
+        that list gave before this call, and count this one."""
+        with self._replies_lock:
+            given = self._replies_given.get((key, block), 0)
+            self._replies_given[(key, block)] = given + 1
+            return given
+
+    def restart_replies_by_block(self) -> None:
+        """Put every ``by_block`` list of this provider back at its first reply
+        (a write of ``responses``, or a scenario reset)."""
+        with self._replies_lock:
+            self._replies_given.clear()
 
     def remember_executed(self, digest: str, at: float) -> None:
         """Record that a transaction ran at time ``at``. A digest that ran before

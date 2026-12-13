@@ -147,6 +147,18 @@ class Chain(ABC):
         found.extend(sorted(getattr(self, "heads", {}).items()))
         return found
 
+    #: The methods whose ``responses`` entry can hold ``by_block``, a list of
+    #: replies for one block height. ``block_of`` reads the height of a request
+    #: for each of them. The control API refuses ``by_block`` for any other
+    #: method: the list would be stored and reach no reply.
+    by_block_methods: frozenset[str] = frozenset()
+
+    def block_of(self, request: dict) -> int | None:
+        """The block height that one request asks for, or None when it names no
+        height: another method, a named tag such as ``latest``, or a parameter
+        that is no number. Default: None, for a chain with no ``by_block_methods``."""
+        return None
+
     @abstractmethod
     def build_success(self, request: dict, scenario: dict, quirks: dict, interface: str = "") -> tuple[int, dict]:
         """Return (http_status, response_body) for the success path.

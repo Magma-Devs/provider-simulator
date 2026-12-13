@@ -305,6 +305,27 @@ A WebSocket subscribe frame and a WebSocket unsubscribe frame go through the sam
 curl -s -X POST "$SIM_CONTROL_URL/scenario" -H "Content-Type: application/json" -d '{"providers":{"1":{"chain_family":"eth","responses":{"eth_call":{"error_stub":"revert"}}}}}'
 ```
 
+### A list of replies for one block height
+
+A caller that reads the same block twice, with no wait between the two reads, needs a provider whose answer changes from the first read to the second. A test cannot change a canned reply in that time. A plain call counter such as `fail_first_n` does not help: a router calls the same method on every provider by itself, and its own calls use the count up.
+
+So the `responses` entry of `eth_getBlockByNumber` can hold `by_block`: for each block height, a list of replies.
+
+```bash
+# Block 0x1312CF8: a different hash on the first call, and the normal reply from the second call on
+curl -s -X POST "$SIM_CONTROL_URL/scenario" -H "Content-Type: application/json" -d '{"providers":{"eth-cv-sim:1":{"responses":{"eth_getBlockByNumber":{"by_block":{"0x1312CF8":[{"result":{"hash":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},{}]}}}}}}'
+```
+
+- **The order.** The first call for the height gets the first reply of its list, the second call the second, and the last reply repeats from then on.
+- **What moves a list.** Only a call for that height that takes a reply from it. A call for another height, a call for a named tag such as `latest`, a call of another method, and a call that gets a fault move nothing. So a router's own polling does not use the list up.
+- **A reply.** It holds one of `result`, `error` and `error_stub`, as a `responses` entry does, and it can hold `http_status` beside an error. An empty reply, `{}`, is what the method answers with no list. A `result` that is an object gets the `number` of the request, as a normal reply does.
+- **A height.** A whole number of 0 or more, in decimal or in hex with `0x`, in any letter case. A named tag has no list.
+- **The rest of the entry.** A `result` or a fault key beside `by_block` still applies: it answers every other height, and an empty reply falls back to it.
+- **Each provider keeps its own place** in each of its lists.
+- **Starting again.** Any write of `responses` for the provider puts each of its lists back at the first reply. So do `POST /reset` and `POST /reset/all`. A write of another field, such as `latency_ms`, keeps the place.
+
+The control API answers 400 for a list that would reach no reply: a method other than `eth_getBlockByNumber`, a provider of another chain, a `body` beside `by_block`, an empty list, a key that is no block height, and an unknown key in a reply. Only the ETH chain reads a block height from a request today.
+
 ## REST surface
 
 The REST listener serves the Cosmos REST routes that `stubs_rest.py` lists in `REST_METHOD_DEFAULTS`, keyed by verb and path template. A provider serves REST on the ports that `provider_simulator/topology.py` lists for its `rest` endpoint. A verb and path that the table does not hold answers `not_found`.

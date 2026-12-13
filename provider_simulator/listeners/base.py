@@ -319,7 +319,10 @@ class Listener(ABC):
                 request_id = self.request_id(parsed)
                 waited = verdict.kind != "hang"
             else:
-                status, body = self.build_content(parsed, _content_scenario(scenario, targeted), request)
+                content = _content_scenario(scenario, targeted)
+                if "by_block" in method_cfg:
+                    content = self.reply_by_block(content, parsed, method_cfg)
+                status, body = self.build_content(parsed, content, request)
                 result = self.build_success(status, body)
                 status_label = self.success_label(status, body, parsed)
                 request_id = self.response_id(body) or self.request_id(parsed)
@@ -368,6 +371,30 @@ class Listener(ABC):
         that needs more than the parsed fields."""
         chain = self.provider.pool.chain_object
         return chain.build_success(parsed, scenario, self.provider.quirks.snapshot(), self.endpoint.interface)
+
+    def reply_by_block(self, scenario: dict, parsed: dict, method_cfg: dict) -> dict:
+        """Return the scenario that the content of one request reads, with the
+        ``by_block`` list of its ``responses`` entry resolved to one reply.
+
+        ``by_block`` holds a list of replies for each block height it names.
+        The first request for a height gets the first reply of its list, the
+        second request the second, and the last reply repeats from then on.
+        Each reply is merged over the rest of the entry, so an empty reply is
+        what the method answers with no list. A request for a height that the
+        entry does not name, or for no height at all, gets the rest of the
+        entry and moves no list.
+
+        The flow calls this only for a request that gets no fault and no canned
+        body, so only a request that takes a reply from a list moves it.
+        """
+        key = self.method_key(parsed)
+        entry = {k: v for k, v in method_cfg.items() if k != "by_block"}
+        block = self.provider.pool.chain_object.block_of(parsed)
+        if block is not None and block in method_cfg["by_block"]:
+            replies = method_cfg["by_block"][block]
+            given = self.provider.take_reply_by_block(key, block)
+            entry.update(replies[min(given, len(replies) - 1)])
+        return {**scenario, "responses": {**(scenario.get("responses") or {}), key: entry}}
 
     def corrupt(self, result: ServeResult, status_label: str, scenario: dict) -> str:
         """Apply the corruption of the scenario to a reply of this endpoint, and

@@ -281,6 +281,26 @@ curl -si -X POST "$SIM_CONTROL_URL/scenario" \
   -d '{"providers":{"1":{"chain_family":"eth","responses":{}},"2":{"chain_family":"eth","responses":{}},"3":{"chain_family":"eth","responses":{}}}}'
 ```
 
+
+### A list of replies for one block height
+
+Give one provider a list of replies for `eth_getBlockByNumber` at one block height.
+Each call for that height gets the next reply, and the last reply repeats.
+A call for another height, or for `latest`, gets the normal reply and moves nothing.
+See "A list of replies for one block height" in `using_the_simulator.md` for every rule.
+
+```bash
+# provider eth-cv-sim:1, block 0x1312CF8: another hash on the first call, the normal block after it
+curl -si -X POST "$SIM_CONTROL_URL/scenario" \
+  -H "Content-Type: application/json" \
+  -d '{"providers":{"eth-cv-sim:1":{"responses":{"eth_getBlockByNumber":{"by_block":{"0x1312CF8":[{"result":{"hash":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},{}]}}}}}}'
+
+# the same block: no block on the first call, an error on the second, the normal block after it
+curl -si -X POST "$SIM_CONTROL_URL/scenario" \
+  -H "Content-Type: application/json" \
+  -d '{"providers":{"eth-cv-sim:1":{"responses":{"eth_getBlockByNumber":{"by_block":{"0x1312CF8":[{"result":null},{"error":{"code":-32000,"message":"header not found"}},{}]}}}}}}'
+```
+
 ---
 
 ## Common test recipes

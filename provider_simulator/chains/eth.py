@@ -27,6 +27,9 @@ Method-specific behaviour:
   the first thing tested, so a provider at rest never takes the new path,
   because the router's pruning verification asks it for block 0 and must get a
   block.
+  A ``responses`` entry of this method can hold ``by_block``: a list of replies
+  for one block height, given one per call (see ``Listener.reply_by_block``).
+  ``block_of`` reads the height of a request for it.
 - ``eth_getLogs`` — models head-fresh-but-logs-lagged: when the query's upper
   bound exceeds ``logs_indexed_up_to``, return no logs (``empty``) or only the
   indexed ones (``partial``).
@@ -95,9 +98,20 @@ class EthChain(Chain):
     name = "eth"
     quirks_type = EthQuirks
     reads_frozen_head = True
+    by_block_methods = frozenset({"eth_getBlockByNumber"})
 
     def __init__(self) -> None:
         self.head = AdvancingHead(int(ETH_METHOD_DEFAULTS["eth_blockNumber"], 16))
+
+    def block_of(self, request: dict) -> int | None:
+        if request.get("method") not in self.by_block_methods:
+            return None
+        params = request.get("params")
+        if not isinstance(params, list) or not params:
+            return None
+        # A named tag is no number, so "latest" names no height here: a router
+        # asks every provider for it by itself, and must not move a list.
+        return _parse_block_number(params[0])
 
     def error_stub(self, name: str) -> dict:
         return ETH_ERROR_STUBS[name]
