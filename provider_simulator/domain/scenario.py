@@ -67,6 +67,58 @@ _CHOSEN_NAME_CHARS = frozenset("-_." + string.digits + string.ascii_letters)
 _WHOLE_NUMBER = re.compile(r"0|-?[1-9][0-9]*")
 _SIGNED_64_BIT = range(-(2**63), 2**63)
 
+# The statuses of a redirect: 301, 302 and 303 make an HTTP client send a GET
+# without the body, and 307 and 308 make it send the request again as it was.
+REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+# Where a redirect points (redirect_location).
+REDIRECT_TARGETS = ("same_host", "subdomain", "https", "off_site")
+
+# The host of an ``off_site`` redirect. ``.invalid`` is reserved (RFC 6761): no
+# name under it resolves, so a client that follows the redirect anyway fails
+# its lookup and reaches no server.
+OFF_SITE_HOST = "off-site.invalid"
+
+# The label that a ``subdomain`` redirect puts in front of the host the request
+# was sent to.
+SUBDOMAIN_LABEL = "redirect"
+
+_REDIRECT_KEYS = {"status", "to", "port", "hops"}
+
+
+def redirect_error(redirect: object) -> str:
+    """The reason a ``redirect`` setting cannot be used, or "" when it can.
+
+    The same rule reads the setting of a provider and of a ``responses`` entry.
+    An unknown key is refused, so a typo such as ``hop`` fails loudly and does not
+    redirect once when the test asked for three hops.
+    """
+    if redirect is None:
+        return ""
+    shape = (
+        'redirect must be null or {"status": 301 | 302 | 303 | 307 | 308, "to": "same_host" | "subdomain" | '
+        '"https" | "off_site", "port": a port (optional), "hops": 1 or more (optional)}'
+    )
+    if not isinstance(redirect, dict):
+        return f"{shape}, got {redirect!r}"
+    unknown = set(redirect) - _REDIRECT_KEYS
+    if unknown:
+        return f"{shape}, got the unknown key(s) {sorted(unknown)}"
+    status = redirect.get("status")
+    if isinstance(status, bool) or status not in REDIRECT_STATUSES:
+        return f"redirect.status must be one of {list(REDIRECT_STATUSES)}, got {status!r}"
+    if redirect.get("to") not in REDIRECT_TARGETS:
+        return f"redirect.to must be one of {list(REDIRECT_TARGETS)}, got {redirect.get('to')!r}"
+    port = redirect.get("port")
+    if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535):
+        return f"redirect.port must be a port from 1 to 65535 or left out, got {port!r}"
+    if port is not None and redirect["to"] == "off_site":
+        return "redirect.port cannot apply with to='off_site': that redirect names no port of the simulator"
+    hops = redirect.get("hops", 1)
+    if isinstance(hops, bool) or not isinstance(hops, int) or hops < 1:
+        return f"redirect.hops must be a whole number of 1 or more, got {hops!r}"
+    return ""
+
 
 @dataclass
 class ScenarioConfig(IntrospectiveConfig):
@@ -138,6 +190,14 @@ class ScenarioConfig(IntrospectiveConfig):
     # status only sends no header metadata: its trailing metadata is all it
     # carries. None or {} means none.
     reply_trailers: dict[str, str] | None = None
+    # A REST provider answers a targeted request with a redirect instead of its
+    # reply, as {"status": 301 | 302 | 303 | 307 | 308, "to": "same_host" |
+    # "subdomain" | "https" | "off_site", "port": a port (optional), "hops": 1 or
+    # more (optional, 1 by default)}. See redirect_location for where each "to"
+    # points, and the REST listener for how a followed hop is answered. In a
+    # ``responses`` entry it redirects that route only, so the head polls of a
+    # router keep their answer. None means no redirect.
+    redirect: dict | None = None
 
     # The headers that frame a reply or the WebSocket handshake, and the
     # Content-Type that names the provider. A chosen value would break the reply,
@@ -187,6 +247,32 @@ class ScenarioConfig(IntrospectiveConfig):
         self._validate_chosen(cfg, "reply_headers")
         self._validate_chosen(cfg, "reply_trailers")
         self._validate_frozen_head(cfg)
+        self._validate_redirect(cfg)
+
+    def _validate_redirect(self, cfg: dict) -> None:
+        """Refuse a redirect that names a status, a target or a hop count that it cannot send
+        (redirect_error), and one whose ``transports`` filter leaves out ``http``: only the
+        REST listener, on the ``http`` transport, answers with a redirect. A provider with no
+        REST endpoint is refused by the control API, which knows the endpoints.
+
+        The filter rule reads the values merged over the stored ones, because an update can
+        name the filter or the redirect alone, and it reads the redirect of each ``responses``
+        entry as well as the provider's own."""
+        err = redirect_error(cfg.get("redirect"))
+        if err:
+            raise ValueError(err)
+        transports = cfg.get("transports", self.transports)
+        responses = cfg.get("responses", self.responses)
+        entries = responses.values() if isinstance(responses, dict) else ()
+        redirected = bool(cfg.get("redirect", self.redirect)) or any(
+            isinstance(entry, dict) and entry.get("redirect") for entry in entries
+        )
+        if redirected and transports is not None and "http" not in transports:
+            raise ValueError(
+                f"redirect cannot apply with transports={transports!r}: only the REST listener answers "
+                "with a redirect, on the 'http' transport. Clear the redirect in the same update to "
+                "set this filter"
+            )
 
     def _validate_frozen_head(self, cfg: dict) -> None:
         """Refuse a frozen head that is not a block number.

@@ -135,11 +135,16 @@ Every row also says what the provider received:
 | `grpc_status` | gRPC only: the name of the status that the simulator sent, `OK` for a reply | `null` on every other interface. On a gRPC row it is `null` in three cases: the provider still holds the call, the caller went away during the wait, or the simulator could not build the reply message |
 | `body_len` | REST and GraphQL: the length in bytes of the request body. On REST it is set for a verb other than GET and HEAD. On GraphQL it is set for every request, a request with no body and a body that cannot be read included. An empty body gives 0. | `null` on every other interface, and on a REST GET or HEAD |
 | `body_sha256` | REST and GraphQL: the SHA-256 of the request body, as hexadecimal text. A test hashes the bytes that it sent and compares. The row holds it from the moment the request arrives, so a test can read it while the provider still holds the request. | `null` on every other interface, and on a REST GET or HEAD |
-| `path` | GraphQL only: the URL path that the request was sent to. A GraphQL provider answers at any path, so a test reads which one the router used. | `null` on every other interface |
+| `path` | GraphQL, and a REST row of a redirect: the URL path that the request was sent to. A GraphQL provider answers at any path, so a test reads which one the router used. | `null` on every other interface, except a REST row of a redirect (see [Redirects](#redirects)) |
+| `query` | A REST row of a redirect: the query of the request, each name with the list of its values. | `null` on every other row |
+| `redirect_hop` | A REST row of a redirect: `0` for the request that the provider redirected, `1` or more for a hop that the client followed. | `null` on every other row |
+| `location` | A REST row that the provider answered with a redirect: the `Location` that it sent. | `null` on every other row, a followed hop that was served included |
 
 `grpc_status` says what the simulator sent. It does not say that the caller received it.
 
 On REST the `status` of a row reads `error` for any reply outside 2xx, including a refusal that a test staged on a known route with `http_status` and `body`. A 404 for a path that the simulator does not serve reads `not_found`.
+
+A REST row that the provider answered with a redirect reads `redirect`. A row with the method `*` and the status `tls_handshake` is a TLS connection that a client opened on a plain HTTP provider port: the port closed it (see [Redirects](#redirects)).
 
 The control API has no authentication. So a secret that a request carries in a header can be read from `GET /history`.
 
@@ -310,6 +315,33 @@ curl -s -X POST "$SIM_CONTROL_URL/scenario" -H "Content-Type: application/json" 
 The REST listener serves the Cosmos REST routes that `stubs_rest.py` lists in `REST_METHOD_DEFAULTS`, keyed by verb and path template. A provider serves REST on the ports that `provider_simulator/topology.py` lists for its `rest` endpoint. A verb and path that the table does not hold answers `not_found`.
 
 The route `POST /cosmos/tx/v1beta1/txs` accepts a broadcast by default and answers a `tx_response` with `code` 0. To make one provider refuse it, set `http_status` and `body` for the key `["POST", "/cosmos/tx/v1beta1/txs"]` in `responses`. A `latency_ms` delays the answer, and `mode` `hang` holds the request for 30 seconds and then closes the connection. The simulator never reads the body of a REST request, so the answer does not depend on the transaction that was sent.
+
+### Redirects
+
+A REST provider answers with a redirect when its `redirect` is set, for the whole provider or for one route in `responses`:
+
+```bash
+# one route of provider 1 sends a 302 to the same host, two hops in a row
+curl -s -X POST "$SIM_CONTROL_URL/scenario" -H "Content-Type: application/json" -d '{"providers":{"lava-sim-rest:1":{"responses":[[["GET","/cosmos/bank/v1beta1/balances/{address}"],{"redirect":{"status":302,"to":"same_host","hops":2}}]]}}}'
+
+# every request to provider 2 (its head polls included) gets a 307 to another site
+curl -s -X POST "$SIM_CONTROL_URL/scenario" -H "Content-Type: application/json" -d '{"providers":{"lava-sim-rest:2":{"redirect":{"status":307,"to":"off_site"}}}}'
+```
+
+| Key | Value |
+|---|---|
+| `status` | `301`, `302`, `303`, `307` or `308`. The reply has this status, a `Location` header and a JSON body that repeats the `Location`. |
+| `to` | Where the `Location` points. `same_host`: the host name and the port that the request was sent to, over http. `subdomain`: `redirect.` in front of that host name. `https`: the same host name and port, over https. `off_site`: the host `off-site.invalid`, which never resolves (RFC 6761). The host and the port come from the request's `Host` header: a `Host` with no port, as a request through the Gateway sends, gives a `Location` with no port, and a request with no `Host` header gets `localhost` and the provider's port. |
+| `port` | Optional: the port of the `Location`, for `same_host`, `subdomain` and `https`. Another provider's port sends the hop to that provider. Not allowed with `off_site`. |
+| `hops` | Optional, `1` by default: how many redirects in a row the request gets. A hop past the last one is served as the request itself. |
+
+The `Location` path is `/__sim_redirect/<hop>/<request id>/<route verb>/<the path of the request>`, with no query. The provider serves that path as the request that it repeats, with the same request id and the same route, so its row names the route's template and `GET /history?request_id=<id>` returns every hop. The route verb keeps a hop on its route when the client changes the verb: after a 301, 302 or 303 an HTTP client sends a POST again as a GET with no body, and the hop is still served by the POST route (a route-scoped `hops` keeps counting). The row's method names the verb that the client sent, so a test reads the change there: `GET /cosmos/tx/v1beta1/simulate` on the hop of a POST simulate. A hop is answered by the provider of the port that it reaches, under that provider's own scenario. Through the Gateway, which picks one of the REST providers for each request, a hop can reach another provider than the one that redirected: a test that needs every hop on one provider sends the request to that provider's own port. Because the `Location` carries no query, a query on a hop row is one that the client added itself, such as an `auth-query` of the router.
+
+Each row of a redirect records what the provider received: `path` (the marker path on a hop), `query`, `redirect_hop`, `location`, and, as on every REST row, `headers`, `body_len` and `body_sha256`. So a test reads, hop by hop, the verb, the body, the auth headers and the auth query that the client sent. A hop that reaches a provider in the mode `down` keeps its request id, `path`, `query` and `redirect_hop` on its `*` row, although the provider reads nothing else of it.
+
+The simulator has no TLS. A client that follows an `https` redirect opens a TLS connection on the plain HTTP port: the port writes a row with the method `*` and the status `tls_handshake`, and closes the connection. That row proves that the client followed the redirect. A `subdomain` hop reaches a provider only where `redirect.<host>` resolves to the simulator: on a Mac `redirect.localhost` does, and a cluster's DNS resolves no name under a Service name, so the client gets no answer there. A request sent to an IP address gets `redirect.<address>`, which no resolver answers either: the client fails its lookup as it does for `off_site`, so send the request to a host name when the two must differ.
+
+A `redirect` is refused with HTTP 400 on a provider that has no REST endpoint, under a `responses` key that is a method name, with a `transports` filter that leaves out `http` (read on the stored scenario too, and for the redirect of a `responses` entry as for the provider's own), and with an unknown key or value. The `ports` filter, `latency_ms` and `reply_headers` apply to it as to any reply; a chosen `Location` header, in any letter case, is replaced by the redirect's own. A redirected request takes a slot of a `fail_first_n` window, as every targeted request does, and the redirect answers it instead of the windowed fault.
 
 ## Solana surface
 
