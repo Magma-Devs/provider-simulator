@@ -272,9 +272,13 @@ class Listener(ABC):
 
         # Provider-wide down is pre-parse: no body is read, so the row records
         # method="*" and no request id, on every interface. The provider does
-        # not wait for the latency, so the row records 0.
+        # not wait for the latency, so the row records 0. A followed hop of a
+        # redirect is the one exception: its path names its hop and request id
+        # (redirect_mark), so its row keeps them, and a reader of the request's
+        # rows sees that the client followed.
         if targeted and mode == "down":
-            self.provider.log.finalize(entry, method="*", status="down", latency_ms=0)
+            request_id = self._record_redirect_mark(entry, request)
+            self.provider.log.finalize(entry, method="*", status="down", latency_ms=0, request_id=request_id)
             return with_reply_headers(self.build_down(), chosen, trailers)
 
         try:
@@ -289,7 +293,8 @@ class Listener(ABC):
             )
             return with_reply_headers(direct.result, chosen, trailers)
         except ParseError as exc:
-            self.provider.log.finalize(entry, method="*", status="parse_error", latency_ms=0)
+            request_id = self._record_redirect_mark(entry, request)
+            self.provider.log.finalize(entry, method="*", status="parse_error", latency_ms=0, request_id=request_id)
             return with_reply_headers(self.build_parse_error(exc), chosen, trailers)
 
         # Per-method override merge (targeted endpoints only — the transports
@@ -330,7 +335,10 @@ class Listener(ABC):
                     latency_ms=latency,
                     request_id=self.request_id(parsed),
                 )
-                return with_reply_headers(planned, {**chosen, **planned.reply_headers}, trailers)
+                # The redirect's own Location replaces a chosen one in any letter
+                # case: two Location headers would send the hop to either.
+                kept = {name: value for name, value in chosen.items() if name.lower() != "location"}
+                return with_reply_headers(planned, {**kept, **planned.reply_headers}, trailers)
         if hop:
             self.provider.log.record_redirect(entry, request.path, request.query, hop)
 
@@ -446,6 +454,23 @@ class Listener(ABC):
         request that did not come from one. Default: None. The REST listener
         reads it from the path that its redirect sent the client to."""
         return None
+
+    def redirect_mark(self, request: RawRequest) -> "tuple[int, int | str | None] | None":
+        """``(hop, request id)`` that the path of a followed hop names, read
+        before the request is parsed, or None. Default: None. The REST listener
+        reads it from the path that its redirect sent the client to."""
+        return None
+
+    def _record_redirect_mark(self, entry: dict, request: RawRequest) -> "int | str | None":
+        """Write the hop of a followed redirect on a row that ends before the
+        request is parsed, and return its request id (None for any other
+        request)."""
+        mark = self.redirect_mark(request)
+        if mark is None:
+            return None
+        hop, request_id = mark
+        self.provider.log.record_redirect(entry, request.path, request.query, hop)
+        return request_id
 
     def build_redirect(self, parsed: dict, redirect: dict, request: RawRequest, next_hop: int) -> "ServeResult | None":
         """The redirect that sends the client on to hop ``next_hop``, with its

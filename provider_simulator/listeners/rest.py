@@ -91,11 +91,14 @@ def _caller_request_id(request: RawRequest) -> str | None:
 
 
 # The path a redirect of this listener sends the client to:
-# /__sim_redirect/<hop>/<request id>/<the path of the request>. The listener
-# reads the hop and the request id back from a followed hop, and serves the path
-# after them as the request it repeats. The request id keeps a hop on the history
-# rows of the request: a Location carries no query, where a caller may have put
-# the id, so a query that a followed hop carries is one the client added itself.
+# /__sim_redirect/<hop>/<request id>/<route verb>/<the path of the request>. The
+# listener reads the hop, the request id and the verb of the route back from a
+# followed hop, and serves the path after them as the request it repeats, under
+# that route. The request id keeps a hop on the history rows of the request: a
+# Location carries no query, where a caller may have put the id, so a query that a
+# followed hop carries is one the client added itself. The route verb keeps a hop
+# on its route when the client changes the verb: a 301, 302 or 303 makes an HTTP
+# client send a POST again as a GET, and a POST-only route has no GET template.
 _REDIRECT_MARK = "/__sim_redirect/"
 
 
@@ -116,22 +119,26 @@ def _request_id_of_token(token: str) -> "int | str | None":
     return None
 
 
-def _split_redirect_mark(path: str) -> "tuple[int | None, int | str | None, str]":
-    """``(hop, request id, path)`` of a path that a redirect of this listener sent
-    the client to, or ``(None, None, path)`` for any other path."""
+def _split_redirect_mark(path: str) -> "tuple[int | None, int | str | None, str | None, str]":
+    """``(hop, request id, route verb, path)`` of a path that a redirect of this
+    listener sent the client to, or ``(None, None, None, path)`` for any other
+    path."""
     if not path.startswith(_REDIRECT_MARK):
-        return None, None, path
+        return None, None, None, path
     hop_text, _, rest = path[len(_REDIRECT_MARK) :].partition("/")
     token, _, rest = rest.partition("/")
-    if not hop_text.isdigit():
-        return None, None, path
-    return int(hop_text), _request_id_of_token(token), "/" + rest
+    verb, _, rest = rest.partition("/")
+    if not hop_text.isdigit() or not verb.isalpha() or not verb.isupper():
+        return None, None, None, path
+    return int(hop_text), _request_id_of_token(token), verb, "/" + rest
 
 
-def _host_and_port(request: RawRequest, default_port: int) -> "tuple[str, int]":
+def _host_and_port(request: RawRequest, default_port: int) -> "tuple[str, int | None]":
     """The host name and the port that the client sent the request to, from its
-    ``Host`` header. A request with no ``Host`` header (HTTP/1.0) gets ``localhost``
-    and the port of the endpoint."""
+    ``Host`` header. A ``Host`` with no port names none: the client used the
+    default port of its scheme, as a router that reaches a provider through the
+    Gateway does, so the Location names none either. A request with no ``Host``
+    header (HTTP/1.0) gets ``localhost`` and the port of the endpoint."""
     host = next((value for name, value in (request.headers or {}).items() if name.lower() == "host"), "")
     if not host:
         return "localhost", default_port
@@ -140,25 +147,33 @@ def _host_and_port(request: RawRequest, default_port: int) -> "tuple[str, int]":
     if ":" in hostname:
         hostname = f"[{hostname}]"  # an IPv6 address
     try:
-        port = parts.port or default_port
+        port = parts.port
     except ValueError:
         port = default_port
     return hostname, port
 
 
 def redirect_location(
-    redirect: dict, request: RawRequest, path: str, request_id: object, next_hop: int, port: int
+    redirect: dict,
+    request: RawRequest,
+    path: str,
+    request_id: object,
+    next_hop: int,
+    port: int,
+    route_verb: str = "GET",
 ) -> str:
     """The ``Location`` of a redirect, for the request that arrived at ``port``.
 
     ``same_host`` keeps the host name and the port that the client used, over
-    http. ``subdomain`` puts ``redirect.`` in front of that host name, and
+    http, and names no port when the ``Host`` of the request named none.
+    ``subdomain`` puts ``redirect.`` in front of that host name, and
     ``https`` keeps the host name and the port and asks for https: the listener
     speaks plain HTTP, so a client that follows it opens a TLS connection that the
     socket adapter records as a ``tls_handshake`` row and closes. ``off_site``
     points to ``off-site.invalid``, a name that never resolves. ``port`` in the
     setting replaces the port, for the first three. The path is the redirect
-    mark, the hop, the request id and the path of the request, with no query.
+    mark, the hop, the request id, the verb of the route and the path of the
+    request, with no query.
     """
     hostname, own_port = _host_and_port(request, port)
     to = redirect["to"]
@@ -166,11 +181,10 @@ def redirect_location(
     scheme = "https" if to == "https" else "http"
     if to == "off_site":
         netloc = OFF_SITE_HOST
-    elif to == "subdomain":
-        netloc = f"{SUBDOMAIN_LABEL}.{hostname}:{target_port}"
     else:
-        netloc = f"{hostname}:{target_port}"
-    return f"{scheme}://{netloc}{_REDIRECT_MARK}{next_hop}/{_request_id_token(request_id)}{path}"
+        host = f"{SUBDOMAIN_LABEL}.{hostname}" if to == "subdomain" else hostname
+        netloc = host if target_port is None else f"{host}:{target_port}"
+    return f"{scheme}://{netloc}{_REDIRECT_MARK}{next_hop}/{_request_id_token(request_id)}/{route_verb}{path}"
 
 
 def allowed_verbs(path: str) -> list[str]:
@@ -196,10 +210,12 @@ class RestListener(Listener):
 
     def parse_request(self, request: RawRequest) -> dict:
         verb = request.verb.upper()
-        route_verb = _ROUTE_VERB.get(verb, verb)
         # A followed hop of a redirect is served as the request it repeats: its
-        # path and its request id come from the path the redirect named.
-        hop, hop_request_id, path = _split_redirect_mark(request.path)
+        # path, its request id and the verb of its route come from the path the
+        # redirect named, so a POST that the client sends again as a GET (after
+        # a 301, 302 or 303) is still served by its POST route.
+        hop, hop_request_id, hop_route_verb, path = _split_redirect_mark(request.path)
+        route_verb = hop_route_verb or _ROUTE_VERB.get(verb, verb)
         req_id = hop_request_id or _caller_request_id(request) or _next_request_id()
 
         template = None
@@ -223,7 +239,8 @@ class RestListener(Listener):
             # ``verb`` is what the caller sent (history and the 404 body report
             # it); ``route_verb`` is the verb the route table was searched
             # under, which is what selects the stub and any per-route override.
-            # They differ only for HEAD.
+            # They differ for HEAD, and for a followed hop whose client changed
+            # the verb (the route verb comes from the redirect's path).
             "verb": verb,
             "route_verb": route_verb,
             "template": template,
@@ -253,9 +270,19 @@ class RestListener(Listener):
     def redirect_hop(self, parsed: dict) -> "int | None":
         return parsed.get("redirect_hop")
 
+    def redirect_mark(self, request: RawRequest) -> "tuple[int, int | str | None] | None":
+        hop, request_id, _verb, _path = _split_redirect_mark(request.path)
+        return None if hop is None else (hop, request_id)
+
     def build_redirect(self, parsed: dict, redirect: dict, request: RawRequest, next_hop: int) -> ServeResult:
         location = redirect_location(
-            redirect, request, parsed.get("path", "/"), parsed.get("request_id"), next_hop, self.endpoint.port
+            redirect,
+            request,
+            parsed.get("path", "/"),
+            parsed.get("request_id"),
+            next_hop,
+            self.endpoint.port,
+            route_verb=parsed.get("route_verb") or parsed.get("verb") or "GET",
         )
         return ServeResult(
             action="respond",

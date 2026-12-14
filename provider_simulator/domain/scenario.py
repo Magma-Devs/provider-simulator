@@ -253,15 +253,25 @@ class ScenarioConfig(IntrospectiveConfig):
         """Refuse a redirect that names a status, a target or a hop count that it cannot send
         (redirect_error), and one whose ``transports`` filter leaves out ``http``: only the
         REST listener, on the ``http`` transport, answers with a redirect. A provider with no
-        REST endpoint is refused by the control API, which knows the endpoints."""
+        REST endpoint is refused by the control API, which knows the endpoints.
+
+        The filter rule reads the values merged over the stored ones, because an update can
+        name the filter or the redirect alone, and it reads the redirect of each ``responses``
+        entry as well as the provider's own."""
         err = redirect_error(cfg.get("redirect"))
         if err:
             raise ValueError(err)
-        transports = cfg.get("transports")
-        if cfg.get("redirect") and transports is not None and "http" not in transports:
+        transports = cfg.get("transports", self.transports)
+        responses = cfg.get("responses", self.responses)
+        entries = responses.values() if isinstance(responses, dict) else ()
+        redirected = bool(cfg.get("redirect", self.redirect)) or any(
+            isinstance(entry, dict) and entry.get("redirect") for entry in entries
+        )
+        if redirected and transports is not None and "http" not in transports:
             raise ValueError(
                 f"redirect cannot apply with transports={transports!r}: only the REST listener answers "
-                "with a redirect, on the 'http' transport"
+                "with a redirect, on the 'http' transport. Clear the redirect in the same update to "
+                "set this filter"
             )
 
     def _validate_frozen_head(self, cfg: dict) -> None:

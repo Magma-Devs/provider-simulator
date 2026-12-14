@@ -56,7 +56,7 @@ def test_a_redirect_answers_its_status_and_a_location_on_the_same_host(status):
     res = listener.serve(_get(_LATEST, headers={"X-Request-Id": "abc"}))
     assert res.action == "respond"
     assert res.status == status
-    assert res.reply_headers["Location"] == f"http://provider-simulator:18551/__sim_redirect/1/sabc{_LATEST}"
+    assert res.reply_headers["Location"] == f"http://provider-simulator:18551/__sim_redirect/1/sabc/GET{_LATEST}"
     row = provider.log.get_history()[0]
     assert (row["status"], row["redirect_hop"], row["location"]) == ("redirect", 0, res.reply_headers["Location"])
     assert row["path"] == _LATEST
@@ -256,7 +256,7 @@ def test_over_http_a_redirect_carries_its_location_and_the_hop_is_answered(sim, 
     resp.read()
     location = resp.getheader("Location")
     assert resp.status == 302
-    assert location == f"http://127.0.0.1:{port}/__sim_redirect/1/swire-1{_LATEST}"
+    assert location == f"http://127.0.0.1:{port}/__sim_redirect/1/swire-1/GET{_LATEST}"
     conn.request("GET", _hop_path(location))
     hop = conn.getresponse()
     assert hop.status == 200
@@ -319,3 +319,80 @@ def test_a_tls_handshake_on_a_provider_port_is_recorded_and_closed(sim, clean_re
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     conn.request("GET", _LATEST)
     assert conn.getresponse().status == 200
+
+
+# ── Where a hop goes, and what its row keeps ────────────────────────────────
+
+
+def test_a_host_with_no_port_gets_a_location_with_no_port():
+    listener, provider = _listener()
+    provider.scenario.update({"redirect": {"status": 302, "to": "same_host"}})
+    res = listener.serve(RawRequest(verb="GET", path=_LATEST, headers={"Host": "rest.example.test"}))
+    assert res.reply_headers["Location"].startswith("http://rest.example.test/__sim_redirect/")
+
+
+def test_a_stored_redirect_and_a_later_filter_without_http_is_refused():
+    config = ScenarioConfig()
+    config.update({"redirect": {"status": 302, "to": "same_host"}})
+    with pytest.raises(ValueError, match="only the REST listener"):
+        config.update({"transports": ["ws"]})
+
+
+def test_a_route_entry_redirect_with_a_filter_without_http_is_refused():
+    with pytest.raises(ValueError, match="only the REST listener"):
+        ScenarioConfig().update(
+            {"transports": ["ws"], "responses": {("GET", _LATEST): {"redirect": {"status": 302, "to": "same_host"}}}}
+        )
+
+
+def test_a_chosen_lowercase_location_is_replaced():
+    listener, provider = _listener()
+    provider.scenario.update(
+        {"redirect": {"status": 302, "to": "off_site"}, "reply_headers": {"location": "http://elsewhere/"}}
+    )
+    res = listener.serve(_get(_LATEST))
+    assert [name for name in res.reply_headers if name.lower() == "location"] == ["Location"]
+
+
+def test_a_302_on_a_post_route_is_followed_as_the_same_route():
+    listener, provider = _listener()
+    provider.scenario.update(
+        {"responses": {("POST", _SIMULATE): {"redirect": {"status": 302, "to": "same_host", "hops": 2}}}}
+    )
+    res = listener.serve(RawRequest(verb="POST", path=_SIMULATE, headers=dict(_HOST), body=b"{}"))
+    statuses = [res.status]
+    while res.status == 302:
+        res = listener.serve(_get(_hop_path(res.reply_headers["Location"])))
+        statuses.append(res.status)
+    assert statuses == [302, 302, 200]
+    rows = provider.log.get_history()
+    assert [row["redirect_hop"] for row in rows] == [0, 1, 2]
+    assert [row["method"] for row in rows] == [f"POST {_SIMULATE}", f"GET {_SIMULATE}", f"GET {_SIMULATE}"]
+
+
+def test_a_hop_to_a_provider_that_is_down_keeps_its_request_id_and_hop():
+    listener, provider = _listener()
+    provider.scenario.update({"redirect": {"status": 302, "to": "same_host"}})
+    first = listener.serve(_get(_LATEST, headers={"X-Request-Id": "down-1"}))
+    provider.scenario.update({"redirect": None, "mode": "down"})
+    listener.serve(_get(_hop_path(first.reply_headers["Location"])))
+    rows = provider.log.get_history()
+    assert [(row["status"], row["request_id"], row["redirect_hop"]) for row in rows] == [
+        ("redirect", "down-1", 0),
+        ("down", "down-1", 1),
+    ]
+
+
+@pytest.mark.timeout(10)
+def test_a_connection_that_sends_nothing_is_closed_after_one_timeout(sim, clean_rest, monkeypatch):
+    import server
+
+    monkeypatch.setattr(server._RestHttpHandler, "timeout", 1)
+    port = port_of("lava-sim-rest", "1", "rest")
+    started = time.monotonic()
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        try:
+            assert raw.recv(1) == b""
+        except ConnectionError:
+            pass
+    assert time.monotonic() - started < 1.8

@@ -406,8 +406,8 @@ class _HttpListenerHandler(_ChosenReplyHeaders):
             value = _content_type_with_caller_address(value, _caller_address(self.client_address))
         super().send_header(keyword, value)
 
-    def handle_one_request(self) -> None:
-        """Read one request, unless the connection opens with a TLS handshake.
+    def handle(self) -> None:
+        """Read the requests of a connection, unless it opens with a TLS handshake.
 
         A provider port speaks plain HTTP. A client that opens TLS on it, such as a
         router following a REST redirect from http to https (the ``https`` target
@@ -417,14 +417,25 @@ class _HttpListenerHandler(_ChosenReplyHeaders):
         ``tls_handshake`` row and closes the connection, which the client reads at
         once as a failed handshake, and a test reads the row as proof that the
         client followed the redirect.
+
+        The check runs once, before the first request of the connection: only a
+        new connection can open with a handshake, and a later request may already
+        sit in the read buffer, where a peek at the socket would not see it.
         """
         if self._opens_with_a_tls_handshake():
             return
-        super().handle_one_request()
+        super().handle()
 
     def _opens_with_a_tls_handshake(self) -> bool:
+        """Whether the connection was handled before its first request: a TLS
+        handshake, recorded and closed, or a client that sent nothing within the
+        timeout, closed as ``http.server`` closes a request line that never comes,
+        without a second wait for it."""
         try:
             first = self.connection.recv(1, socket.MSG_PEEK)
+        except TimeoutError:
+            self.close_connection = True
+            return True
         except OSError:
             return False  # the base class reads the same socket and handles its error
         if first != b"\x16" or _port_is_closed(self.server):
