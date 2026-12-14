@@ -27,6 +27,7 @@ from provider_simulator.domain.call_log import decode_row_headers
 from provider_simulator.domain.endpoint import INTERFACES, TRANSPORTS
 from provider_simulator.domain.registry import Registry
 from provider_simulator.domain.router_headers import ROUTER_HEADER_FAMILIES
+from provider_simulator.domain.scenario import redirect_error
 from provider_simulator.listeners.ws import WsSubscriptions
 from provider_simulator.port_gate import PortGate
 from provider_simulator.resp_proxy import RespProxyRegistry
@@ -333,6 +334,33 @@ def _a_canned_body_no_endpoint_can_serve(provider: object, scenario_updates: dic
     return ""
 
 
+def _a_redirect_no_endpoint_can_apply(provider: object, scenario_updates: dict) -> str:
+    """Refuse a ``redirect`` that would be stored and reach no reply.
+
+    Only the REST listener answers with a redirect. A redirect on a provider with
+    no REST endpoint, or in a ``responses`` entry kept under a method name (a REST
+    route is a ``[verb, template]`` pair), would be stored, and each call would get
+    its normal reply: a test would read that as a router that followed it.
+    """
+    responses = scenario_updates.get("responses")
+    entries = responses.items() if isinstance(responses, dict) else ()
+    redirected = [key for key, cfg in entries if isinstance(cfg, dict) and cfg.get("redirect")]
+    by_method_name = [key for key in redirected if not isinstance(key, tuple)]
+    if by_method_name:
+        return (
+            f"responses[{by_method_name[0]!r}] holds a redirect under a method name. Only a REST route "
+            "redirects, and its entry is a [verb, template] pair"
+        )
+    wants_redirect = bool(scenario_updates.get("redirect")) or bool(redirected)
+    endpoints = list(provider.endpoints)  # type: ignore[attr-defined]
+    if wants_redirect and not any(ep.interface == "rest" for ep in endpoints):
+        return (
+            f"redirect reaches no reply: only a REST endpoint answers with a redirect, and this provider "
+            f"serves {_endpoints_text(endpoints)}"
+        )
+    return ""
+
+
 def _a_frozen_head_that_cannot_apply(provider: object, scenario_updates: dict) -> str:
     """Refuse a ``frozen_head`` that would be stored, echoed by GET /scenario, and
     reach no reply.
@@ -520,7 +548,9 @@ def _normalise_responses(responses: object) -> object:
             if isinstance(cfg, dict) and cfg.get("mode") == "port_closed":
                 raise ValueError(_port_closed_per_method(list(key)))
             if isinstance(cfg, dict):
-                err = _a_per_method_mode_the_simulator_does_not_know(list(key), cfg)
+                err = _a_per_method_mode_the_simulator_does_not_know(list(key), cfg) or redirect_error(
+                    cfg.get("redirect")
+                )
                 if err:
                     raise ValueError(err)
             out[(key[0], key[1])] = cfg
@@ -749,6 +779,7 @@ class ControlApi:
                 or _a_graphql_field_no_endpoint_can_apply(provider, scenario_updates)
                 or _a_canned_body_no_endpoint_can_serve(provider, scenario_updates)
                 or _a_frozen_head_that_cannot_apply(provider, scenario_updates)
+                or _a_redirect_no_endpoint_can_apply(provider, scenario_updates)
             )
             if err:
                 return 400, {"error": f"{key}: {err}"}

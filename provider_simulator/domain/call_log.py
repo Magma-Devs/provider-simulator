@@ -152,6 +152,14 @@ class CallLog:
             "body_len": None,
             "body_sha256": None,
             "path": None,
+            # A REST row that takes part in a redirect: the query of the request
+            # as parse_qs reads it, which hop of the redirect the request is (0
+            # for the request the provider redirected, 1 or more for a followed
+            # hop), and the Location of a redirect the provider answered. None
+            # on every other row.
+            "query": None,
+            "redirect_hop": None,
+            "location": None,
             "pool": self._pool,
             "pid": self._pid,
             "name": self._name,
@@ -269,6 +277,23 @@ class CallLog:
         where the request was sent while it is still in flight."""
         with self._lock:
             entry["path"] = path
+
+    def record_redirect(
+        self,
+        entry: dict,
+        path: str,
+        query: dict | None,
+        hop: int,
+        location: str | None = None,
+    ) -> None:
+        """Write what a reader needs to follow a redirect on a row of record_arrival:
+        the URL path the request was sent to, its query, which hop it is, and the
+        Location of the redirect when the provider answered with one."""
+        with self._lock:
+            entry["path"] = path
+            entry["query"] = {name: list(values) for name, values in (query or {}).items()}
+            entry["redirect_hop"] = hop
+            entry["location"] = location
 
     def push(
         self,

@@ -26,8 +26,12 @@ adapter wait for that latency. The WebSocket adapter closes the connection
 with no wait.
 
 Per-method ``responses`` overrides can shadow the fault keys (mode, latency_ms,
-error probability/code/message, http_status, drop_at) for one method — the
-merged config inherits every provider-wide key the override doesn't set. The
+error probability/code/message, http_status, drop_at, redirect) for one method
+— the merged config inherits every provider-wide key the override doesn't set.
+A ``redirect`` answers before the fault ladder with the reply of
+``build_redirect`` (REST only; the default returns None and serves the request
+as usual), until the request has made its ``hops``: ``redirect_hop`` reads
+which hop a request is, and a hop past the last one is served normally. The
 override key is the transport's ``method_key`` (JSON-RPC, Tendermint RPC and
 gRPC: the method name; REST: the (verb, template) route pair). The transports
 filter scopes per-method overrides the same way it scopes everything else in
@@ -83,6 +87,7 @@ _METHOD_OVERRIDE_KEYS = (
     "error_message",
     "http_status",
     "drop_at",
+    "redirect",
 )
 
 
@@ -219,6 +224,21 @@ class Listener(ABC):
             **headers_by_family(headers),
         )
 
+    def tls_handshake(self) -> None:
+        """Record a client that opened TLS on this plain HTTP endpoint, as a row of
+        the status ``tls_handshake`` with no method and no request id. The socket
+        adapter calls it and closes the connection: a router that followed a REST
+        redirect from http to https (the ``https`` target of ``redirect``) does
+        that, so the row is how a test sees that the router followed it."""
+        self.provider.log.push(
+            "*",
+            "tls_handshake",
+            0,
+            interface=self.endpoint.interface,
+            transport=self.endpoint.transport,
+            port=self.endpoint.port,
+        )
+
     def body_for_history(self, request: RawRequest) -> bytes | None:
         """The request body whose length and SHA-256 the history row records.
         Default: none. REST overrides it for a verb that carries a body."""
@@ -290,6 +310,29 @@ class Listener(ABC):
                     merged[k] = method_cfg[k]
             mode = merged["mode"]
             latency = merged.get("latency_ms", 0)
+
+        # A redirect answers before any canned body, fault or content: the
+        # provider sends the client elsewhere and says nothing about the request.
+        # A followed hop that has had all its redirects is served as the request
+        # it repeats (redirect_hop), and its row records where it was sent.
+        hop = self.redirect_hop(parsed)
+        redirect = merged.get("redirect") if targeted else None
+        if redirect and (hop or 0) < redirect.get("hops", 1):
+            planned = self.build_redirect(parsed, redirect, request, (hop or 0) + 1)
+            if planned is not None:
+                planned.latency_ms = latency
+                location = planned.reply_headers.get("Location")
+                self.provider.log.record_redirect(entry, request.path, request.query, hop or 0, location=location)
+                self.provider.log.finalize(
+                    entry,
+                    method=self.request_method(parsed),
+                    status="redirect",
+                    latency_ms=latency,
+                    request_id=self.request_id(parsed),
+                )
+                return with_reply_headers(planned, {**chosen, **planned.reply_headers}, trailers)
+        if hop:
+            self.provider.log.record_redirect(entry, request.path, request.query, hop)
 
         waited = True  # False for a hang: the provider does not wait for the latency, and the row records 0
         override = self.build_body_override(method_cfg) if method_cfg else None
@@ -397,6 +440,18 @@ class Listener(ABC):
         JSON-RPC, Tendermint RPC and gRPC. REST overrides to its (verb,
         template) pair."""
         return request.get("method") if isinstance(request, dict) else None
+
+    def redirect_hop(self, parsed: dict) -> "int | None":
+        """Which hop of a redirect of this provider the request is: None for a
+        request that did not come from one. Default: None. The REST listener
+        reads it from the path that its redirect sent the client to."""
+        return None
+
+    def build_redirect(self, parsed: dict, redirect: dict, request: RawRequest, next_hop: int) -> "ServeResult | None":
+        """The redirect that sends the client on to hop ``next_hop``, with its
+        ``Location`` in ``reply_headers``. Default: None, as only the REST listener
+        answers with a redirect (the control API refuses one elsewhere)."""
+        return None
 
     def build_body_override(self, method_cfg: dict) -> "ServeResult | None":
         """Per-method canned {status, body} response, bypassing fault + chain.
