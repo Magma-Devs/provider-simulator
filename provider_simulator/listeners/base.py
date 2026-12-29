@@ -99,6 +99,19 @@ def _content_scenario(scenario: dict, targeted: bool) -> dict:
     return {**scenario, "frozen_head": None}
 
 
+def _content_quirks(quirks: dict, targeted: bool) -> dict:
+    """The quirks that the reply content of one endpoint reads.
+
+    ``earliest_block`` obeys the ``transports`` and ``ports`` filters of the scenario
+    block, as ``frozen_head`` does: a test makes one address of a provider a pruned
+    node, and the other address stays an archive node. Every other quirk reaches
+    every endpoint of the provider, filter or not.
+    """
+    if targeted or quirks.get("earliest_block") is None:
+        return quirks
+    return {**quirks, "earliest_block": None}
+
+
 class ParseError(Exception):
     """Raised by ``parse_request`` when the wire is malformed (Tendermint uses
     this to surface a JSON-RPC -32700). Transports that tolerate junk input
@@ -239,7 +252,8 @@ class Listener(ABC):
         recorded_path = self.path_for_history(request)
         if recorded_path is not None:
             self.provider.log.record_path(entry, recorded_path)
-        scenario = self.provider.scenario.snapshot()
+        # Read together: the filters of the scenario say where a quirk applies.
+        scenario, quirks = self.provider.settings()
         # One stateful policy step per request: the transports filter plus the
         # fail_first_n window (consumed here, exactly once).
         targeted, mode = fault_policy.resolve_mode(scenario, self.endpoint, self.provider)
@@ -319,7 +333,12 @@ class Listener(ABC):
                 request_id = self.request_id(parsed)
                 waited = verdict.kind != "hang"
             else:
-                status, body = self.build_content(parsed, _content_scenario(scenario, targeted), request)
+                status, body = self.build_content(
+                    parsed,
+                    _content_scenario(scenario, targeted),
+                    _content_quirks(quirks, targeted),
+                    request,
+                )
                 result = self.build_success(status, body)
                 status_label = self.success_label(status, body, parsed)
                 request_id = self.response_id(body) or self.request_id(parsed)
@@ -360,14 +379,16 @@ class Listener(ABC):
         the flow sets ``latency_ms`` on it."""
         return ServeResult(action="no_body", status=503)
 
-    def build_content(self, parsed: dict, scenario: dict, request: RawRequest) -> tuple[int, object]:
+    def build_content(self, parsed: dict, scenario: dict, quirks: dict, request: RawRequest) -> tuple[int, object]:
         """The success content of one request: its HTTP status and its body.
         The flow asks this hook only when the request gets no fault and no
         canned body. Default: ask the chain object of the pool of the
-        provider. ``request`` is the request of the adapter, for a listener
-        that needs more than the parsed fields."""
+        provider. ``scenario`` and ``quirks`` are what this endpoint reads: the
+        flow has applied the ``transports`` and ``ports`` filters to both.
+        ``request`` is the request of the adapter, for a listener that needs
+        more than the parsed fields."""
         chain = self.provider.pool.chain_object
-        return chain.build_success(parsed, scenario, self.provider.quirks.snapshot(), self.endpoint.interface)
+        return chain.build_success(parsed, scenario, quirks, self.endpoint.interface)
 
     def corrupt(self, result: ServeResult, status_label: str, scenario: dict) -> str:
         """Apply the corruption of the scenario to a reply of this endpoint, and

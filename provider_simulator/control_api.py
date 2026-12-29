@@ -23,6 +23,7 @@ from provider_simulator.build_info import build_info
 from provider_simulator.cache_sim import DEFAULT_MODE as DEFAULT_CACHE_MODE
 from provider_simulator.cache_sim import CacheEntry, CacheSimRegistry, UnknownMode
 from provider_simulator.chains import CHAINS, Chain
+from provider_simulator.chains.base import reported_head
 from provider_simulator.domain.call_log import decode_row_headers
 from provider_simulator.domain.endpoint import INTERFACES, TRANSPORTS
 from provider_simulator.domain.registry import Registry
@@ -91,6 +92,10 @@ def _bad_number(field_name: str, value: object) -> str:
         # _ports_the_provider_does_not_serve's. Named here so a reader does not
         # add a third, contradictory rule.
         return ""
+    if field_name == "blocks_behind":
+        # Negative is allowed: the provider is then ahead of the chain head.
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f"blocks_behind must be an integer, got {value!r}"
     if field_name in ("latency_ms", "pause_ms", "fail_first_n", "blocks"):
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return f"{field_name} must be a non-negative integer, got {value!r}"
@@ -333,6 +338,21 @@ def _a_canned_body_no_endpoint_can_serve(provider: object, scenario_updates: dic
     return ""
 
 
+def _a_filter_that_targets_no_endpoint(provider: object, effective: dict, field_name: str) -> str:
+    """Refuse ``field_name`` when the filters of ``effective`` target none of the
+    provider's endpoints: the value would be stored and would reach no reply."""
+    if _a_filter_scenario_config_refuses(effective):
+        return ""
+    endpoints = list(provider.endpoints)  # type: ignore[attr-defined]
+    if any(fault_policy.targets(effective, ep) for ep in endpoints):
+        return ""
+    return (
+        f"{field_name} cannot apply: with transports={effective.get('transports')!r} and "
+        f"ports={effective.get('ports')!r} this block targets no endpoint (the provider serves "
+        f"{_endpoints_text(endpoints)}). It would be stored and would reach no reply"
+    )
+
+
 def _a_frozen_head_that_cannot_apply(provider: object, scenario_updates: dict) -> str:
     """Refuse a ``frozen_head`` that would be stored, echoed by GET /scenario, and
     reach no reply.
@@ -369,16 +389,40 @@ def _a_frozen_head_that_cannot_apply(provider: object, scenario_updates: dict) -
             f"frozen_head cannot apply: the {chain} chain does not read it, so the provider would keep "
             "answering the moving head"
         )
-    if _a_filter_scenario_config_refuses(effective):
+    return _a_filter_that_targets_no_endpoint(provider, effective, "frozen_head")
+
+
+def _an_earliest_block_that_cannot_apply(provider: object, scenario_updates: dict, quirks_updates: dict) -> str:
+    """Refuse an ``earliest_block`` that no node could have, or that reaches no reply.
+
+    Two cases need the provider, so EthQuirks cannot judge them: a height above the
+    head that the provider reports, because its ``earliest`` would then be higher
+    than its ``latest``; and a filter that targets none of the provider's endpoints,
+    because the provider would answer as an archive node where a test set a pruned
+    one.
+
+    Every field is read EFFECTIVELY, merged over what is already stored, for the
+    reason ``_a_pause_no_named_port_can_serve`` gives. So a ``blocks_behind`` or a
+    ``frozen_head`` that moves the head below a stored ``earliest_block`` is refused
+    too. Only a write is checked: the time-to-live sweep can still lower the head
+    below it, when it clears a ``blocks_behind`` or a ``frozen_head`` that had raised
+    the head.
+    """
+    earliest = {**provider.quirks.snapshot(), **quirks_updates}.get("earliest_block")  # type: ignore[attr-defined]
+    effective = {**provider.scenario.snapshot(), **scenario_updates}  # type: ignore[attr-defined]
+    if earliest is None:
         return ""
-    endpoints = list(provider.endpoints)  # type: ignore[attr-defined]
-    if any(fault_policy.targets(effective, ep) for ep in endpoints):
-        return ""
-    return (
-        f"frozen_head cannot apply: with transports={effective.get('transports')!r} and "
-        f"ports={effective.get('ports')!r} this block targets no endpoint (the provider serves "
-        f"{_endpoints_text(endpoints)}). It would be stored and would reach no reply"
-    )
+    frozen = effective.get("frozen_head")
+    heights = [earliest, effective.get("blocks_behind", 0)] + ([] if frozen is None else [frozen])
+    if any(isinstance(height, bool) or not isinstance(height, int) for height in heights):
+        return ""  # a value of another type is refused by the rule of its own field
+    head = reported_head(provider.pool.chain_object.head.current(), effective)  # type: ignore[attr-defined]
+    if earliest > head:
+        return (
+            f"earliest_block={earliest} is above {head}, the head that this provider reports. A pruned node "
+            "holds its own head, so its earliest block is at the head or below it"
+        )
+    return _a_filter_that_targets_no_endpoint(provider, effective, "earliest_block")
 
 
 # The fields that only the GraphQL listener reads, each with the value that it has
@@ -749,6 +793,7 @@ class ControlApi:
                 or _a_graphql_field_no_endpoint_can_apply(provider, scenario_updates)
                 or _a_canned_body_no_endpoint_can_serve(provider, scenario_updates)
                 or _a_frozen_head_that_cannot_apply(provider, scenario_updates)
+                or _an_earliest_block_that_cannot_apply(provider, scenario_updates, quirks_updates)
             )
             if err:
                 return 400, {"error": f"{key}: {err}"}
@@ -784,9 +829,7 @@ class ControlApi:
             # is the last line and not the place a request is refused: a refusal
             # here would leave the providers written before it changed.
             try:
-                provider.scenario.update(scenario_updates)
-                if quirks_updates:
-                    provider.quirks.update(quirks_updates)
+                provider.apply_settings(scenario_updates, quirks_updates)
             except ValueError as exc:
                 return 400, {"error": f"{provider.key}: {exc}"}
             wishes.extend(self._port_wishes(provider))
@@ -946,8 +989,7 @@ class ControlApi:
         wishes: list = []
         for provider in providers:
             if scenario:
-                provider.scenario.reset()
-                provider.quirks.reset()
+                provider.reset_settings()
                 provider.reset_fail()
                 provider.forget_executed()
                 wishes.extend(self._port_wishes(provider))
@@ -1232,11 +1274,13 @@ class ControlApi:
     def get_scenario(self) -> tuple[int, dict]:
         providers = {}
         for provider in self.registry.all_providers():
-            snap = provider.scenario.snapshot()
+            # Read together, so the reply never holds the scenario of one write
+            # beside the quirks of another.
+            snap, quirks = provider.settings()
             snap.pop("responses", None)  # write-only, like the flat /scenario (tuple keys, REST)
             # Quirks read back flat, exactly as they are written — one dict per
             # provider on the wire, no nesting.
-            snap.update(provider.quirks.snapshot())
+            snap.update(quirks)
             # Beside the fault settings, so a reader of this reply sees the
             # name the router reports rather than only a pool and a slot.
             snap["name"] = provider.name

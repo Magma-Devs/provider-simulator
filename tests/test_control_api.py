@@ -1143,6 +1143,80 @@ def test_a_frozen_head_with_a_ports_filter_leaves_the_ws_address_of_the_provider
         api.reset()
 
 
+# ── earliest_block: a pruned node that no node could be is refused ───────────
+
+
+def _head_of(api, pool):
+    return api.registry.pools[pool].chain_object.head.current()
+
+
+def test_an_earliest_block_above_the_head_is_400_and_the_head_itself_is_accepted():
+    """A pruned node cannot hold a first block above its last one: its `earliest`
+    would be higher than its `latest`."""
+    api = _api()
+    head = _head_of(api, "eth-sim")
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": {"earliest_block": head + 1}}})
+    assert st == 400
+    assert f"earliest_block={head + 1} is above {head}" in resp["error"], resp
+    _, scen = api.get_scenario()
+    assert scen["providers"]["eth-sim:1"]["earliest_block"] is None, "a refused request applies nothing"
+
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": {"earliest_block": head}}})
+    assert st == 200, resp
+
+
+@pytest.mark.parametrize("field_name", ["blocks_behind", "frozen_head"])
+def test_an_earliest_block_is_compared_with_the_head_that_the_provider_reports(field_name):
+    """`blocks_behind` and `frozen_head` choose that head, stored or in the same call,
+    and in either order."""
+    api = _api()
+    head = _head_of(api, "eth-sim")
+    lowered = {field_name: 11 if field_name == "blocks_behind" else head - 11}
+    pruned = {"earliest_block": head - 10}
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": {**lowered, **pruned}}})
+    assert st == 400 and "earliest_block" in resp["error"], resp
+    for first, then in ((lowered, pruned), (pruned, lowered)):
+        api.reset()
+        assert api.apply_scenario({"providers": {"eth-sim:1": first}})[0] == 200
+        st, resp = api.apply_scenario({"providers": {"eth-sim:1": then}})
+        assert st == 400 and "earliest_block" in resp["error"], (first, resp)
+
+
+def test_an_earliest_block_follows_a_head_that_advanced():
+    api = _api()
+    head = _head_of(api, "eth-sim")
+    try:
+        assert api.advance({"chain": "eth", "pool": "eth-sim", "blocks": 50})[0] == 200
+        st, resp = api.apply_scenario({"providers": {"eth-sim:1": {"earliest_block": head + 50}}})
+        assert st == 200, resp
+    finally:
+        api.reset()
+
+
+def test_an_earliest_block_whose_filter_targets_no_endpoint_is_400():
+    """eth-failover-pair-sim:1 serves one http address and no ws address, so the
+    pruned node would apply at no address, and a test would read an archive node."""
+    api = _api()
+    block = {"earliest_block": 100, "transports": ["ws"]}
+    st, resp = api.apply_scenario({"providers": {"eth-failover-pair-sim:1": block}})
+    assert st == 400
+    assert "earliest_block cannot apply" in resp["error"] and "targets no endpoint" in resp["error"], resp
+    st, resp = api.apply_scenario({"providers": {"eth-failover-pair-sim:1": {**block, "transports": ["http"]}}})
+    assert st == 200, resp
+
+
+@pytest.mark.parametrize(
+    "block", [{"earliest_block": "0x10"}, {"frozen_head": "0x10"}, {"ports": 18545}, {"transports": "http"}], ids=str
+)
+def test_a_value_of_a_wrong_type_beside_an_earliest_block_is_400_and_not_a_crash(block):
+    """The rule reads other fields to find the head and the targets, so it must leave a
+    mis-shaped one to the rule that owns it."""
+    api = _api()
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": {"earliest_block": 100, **block}}})
+    assert st == 400, resp
+    assert next(iter(block)) in resp["error"], resp
+
+
 # ── a mis-shaped ports value must be ANSWERED, never dropped ─────────────────
 
 
