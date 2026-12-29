@@ -136,11 +136,19 @@ def test_a_reader_never_sees_the_scenario_of_one_write_beside_the_quirks_of_anot
     pool = Pool(name="eth-failover-twoaddr-sim", chain="eth")
     p = pool.add_provider("1", [Endpoint("jsonrpc", "http", 18638), Endpoint("jsonrpc", "http", 18639)])
     seen: list = []
-    reader = threading.Thread(target=lambda: seen.append(p.settings()))
+    reading = threading.Event()
+
+    def read():
+        reading.set()
+        seen.append(p.settings())
+
+    reader = threading.Thread(target=read)
     write_quirks = p.quirks.update
 
     def read_in_the_middle_of_the_write(updates):
         reader.start()
+        # The reader runs before the check below, so a slow thread start cannot hide a read.
+        assert reading.wait(timeout=5), "the reader thread did not start"
         reader.join(timeout=0.3)
         assert seen == [], "the reader got the settings while only the scenario was written"
         write_quirks(updates)
