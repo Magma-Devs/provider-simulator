@@ -99,6 +99,10 @@ def _caller_request_id(request: RawRequest) -> str | None:
 # followed hop carries is one the client added itself. The route verb keeps a hop
 # on its route when the client changes the verb: a 301, 302 or 303 makes an HTTP
 # client send a POST again as a GET, and a POST-only route has no GET template.
+#
+# The listener reads such a path whatever its scenario, and not only under a
+# redirect: the ``port`` of a redirect sends the hop to another provider, which has
+# no redirect of its own, and a test can clear the redirect between two hops.
 _REDIRECT_MARK = "/__sim_redirect/"
 
 

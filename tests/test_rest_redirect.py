@@ -20,10 +20,13 @@ import time
 
 import pytest
 
+from provider_simulator.control_api import ControlApi
 from provider_simulator.domain.endpoint import Endpoint
 from provider_simulator.domain.provider import Pool
+from provider_simulator.domain.registry import build_registry
 from provider_simulator.domain.scenario import ScenarioConfig, redirect_error
 from provider_simulator.listeners import RawRequest, RestListener
+from provider_simulator.listeners.ws import WsSubscriptions
 from provider_simulator.topology import port_of
 
 REST = Endpoint("rest", "http", 18551)
@@ -396,3 +399,175 @@ def test_a_connection_that_sends_nothing_is_closed_after_one_timeout(sim, clean_
         except ConnectionError:
             pass
     assert time.monotonic() - started < 1.8
+
+
+# ── How a redirect is delivered ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("pause_at", ["after_headers", "mid_body"])
+def test_a_pause_holds_a_redirect(pause_at):
+    listener, provider = _listener()
+    provider.scenario.update({"redirect": {"status": 302, "to": "same_host"}, "pause_at": pause_at, "pause_ms": 500})
+    res = listener.serve(_get(_LATEST))
+    assert (res.status, res.pause_at, res.pause_ms) == (302, pause_at, 500)
+
+
+def test_a_corruption_mode_reaches_a_redirect_and_its_row_still_reads_redirect():
+    listener, provider = _listener()
+    provider.scenario.update(
+        {"redirect": {"status": 302, "to": "same_host"}, "corruption_mode": "missing_field", "missing_field": "code"}
+    )
+    res = listener.serve(_get(_LATEST))
+    assert (res.status, res.corruption_mode, res.missing_field) == (302, "missing_field", "code")
+    row = provider.log.get_history()[0]
+    assert (row["status"], row["location"]) == ("redirect", res.reply_headers["Location"])
+
+
+def test_over_http_a_paused_and_truncated_redirect_keeps_its_status_and_location(sim, clean_rest):
+    """The corruption breaks the body and the pause splits it. The status line and the
+    ``Location`` stay whole, so a client can still follow the redirect."""
+    port = port_of("lava-sim-rest", "1", "rest")
+    status, err = _post_json(
+        sim["control"] + "/scenario",
+        {
+            "providers": {
+                "lava-sim-rest:1": {
+                    "redirect": {"status": 302, "to": "same_host"},
+                    "corruption_mode": "truncated",
+                    "pause_at": "after_headers",
+                    "pause_ms": 300,
+                }
+            }
+        },
+    )
+    assert status == 200, err
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", _LATEST)
+    resp = conn.getresponse()
+    headers_at = time.monotonic()
+    raw = resp.read()
+    assert time.monotonic() - headers_at >= 0.2
+    assert resp.status == 302
+    assert resp.getheader("Location").startswith(f"http://127.0.0.1:{port}/__sim_redirect/1/")
+    with pytest.raises(ValueError):
+        json.loads(raw)
+
+
+# ── A redirect that could reach no reply ────────────────────────────────────
+
+
+@pytest.mark.parametrize("redirect", [{}, [], "", 0, False])
+def test_an_empty_redirect_under_a_method_name_is_refused(redirect):
+    api = ControlApi(build_registry(), WsSubscriptions())
+    status, body = api.apply_scenario(
+        {"providers": {"eth-sim:1": {"responses": {"eth_blockNumber": {"redirect": redirect}}}}}
+    )
+    assert status == 400
+    assert "redirect" in body["error"]
+
+
+def test_a_null_redirect_under_a_method_name_is_no_redirect():
+    api = ControlApi(build_registry(), WsSubscriptions())
+    status, body = api.apply_scenario(
+        {"providers": {"eth-sim:1": {"responses": {"eth_blockNumber": {"redirect": None}}}}}
+    )
+    assert status == 200, body
+
+
+_REST_PORT, _TENDERMINT_PORT = 29551, 29552
+_BOTH = "lava-sim-rest:both"
+
+
+def _api_with_a_provider_of_two_interfaces():
+    """No pool of the topology serves REST beside another interface, so the provider
+    that a ``ports`` filter can split is added here."""
+    api = ControlApi(build_registry(), WsSubscriptions())
+    api.registry.pools["lava-sim-rest"].add_provider(
+        "both", [Endpoint("rest", "http", _REST_PORT), Endpoint("tendermintrpc", "http", _TENDERMINT_PORT)]
+    )
+    return api
+
+
+_PROVIDER_REDIRECT = {"redirect": {"status": 302, "to": "same_host"}}
+_ROUTE_REDIRECT = {"responses": [[["GET", _LATEST], _PROVIDER_REDIRECT]]}
+
+
+@pytest.mark.parametrize("block", [_PROVIDER_REDIRECT, _ROUTE_REDIRECT])
+def test_a_redirect_whose_ports_filter_names_no_rest_port_is_refused(block):
+    api = _api_with_a_provider_of_two_interfaces()
+    status, body = api.apply_scenario({"providers": {_BOTH: {**block, "ports": [_TENDERMINT_PORT]}}})
+    assert status == 400
+    assert "only a REST endpoint answers with a redirect" in body["error"]
+    assert str(_TENDERMINT_PORT) in body["error"]
+    for ports in ([_REST_PORT], [_REST_PORT, _TENDERMINT_PORT], None):
+        status, body = api.apply_scenario({"providers": {_BOTH: {**block, "ports": ports}}})
+        assert status == 200, body
+
+
+@pytest.mark.parametrize("block", [_PROVIDER_REDIRECT, _ROUTE_REDIRECT])
+def test_a_stored_redirect_and_a_later_ports_filter_with_no_rest_port_is_refused(block):
+    api = _api_with_a_provider_of_two_interfaces()
+    assert api.apply_scenario({"providers": {_BOTH: block}})[0] == 200
+    status, body = api.apply_scenario({"providers": {_BOTH: {"ports": [_TENDERMINT_PORT]}}})
+    assert status == 400
+    assert "only a REST endpoint answers with a redirect" in body["error"]
+    # The same filter is accepted by the update that clears the redirect.
+    cleared = {"redirect": None, "responses": {}, "ports": [_TENDERMINT_PORT]}
+    status, body = api.apply_scenario({"providers": {_BOTH: cleared}})
+    assert status == 200, body
+
+
+def test_a_ports_filter_of_a_wrong_shape_gets_its_own_reason():
+    api = _api_with_a_provider_of_two_interfaces()
+    status, body = api.apply_scenario({"providers": {_BOTH: {**_PROVIDER_REDIRECT, "ports": []}}})
+    assert status == 400
+    assert "ports must not be empty" in body["error"]
+
+
+# ── The marker path does not depend on the scenario ─────────────────────────
+
+
+def test_a_hop_is_served_by_a_provider_that_has_no_redirect_of_its_own():
+    """The ``port`` of a redirect sends the hop to another provider, whose scenario
+    holds no redirect. So a listener reads the marker path whatever its scenario:
+    a marker read only under a redirect would answer this hop with a 404."""
+    pool = Pool(name="lava-sim-rest", chain="lava")
+    endpoints = [Endpoint("rest", "http", port) for port in (18551, 18552)]
+    providers = [pool.add_provider(str(i), [ep]) for i, ep in enumerate(endpoints, start=1)]
+    first, second = (RestListener(provider, ep) for provider, ep in zip(providers, endpoints))
+    providers[0].scenario.update({"redirect": {"status": 302, "to": "same_host", "port": 18552}})
+    res = first.serve(_get(_LATEST, headers={"X-Request-Id": "cross-1"}))
+    assert res.reply_headers["Location"].startswith("http://provider-simulator:18552/")
+    assert second.serve(_get(_hop_path(res.reply_headers["Location"]))).status == 200
+    row = providers[1].log.get_history()[0]
+    assert (row["status"], row["redirect_hop"], row["request_id"]) == ("success", 1, "cross-1")
+
+
+# ── Only a REST port looks for a TLS handshake ──────────────────────────────
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    ("pool", "interface"),
+    [("eth-sim", "jsonrpc"), ("btc-sim", "jsonrpc"), ("lava-sim-tm", "tendermintrpc"), ("sui-graphql-sim", "graphql")],
+)
+def test_a_port_that_is_not_rest_reads_its_connection_as_before(sim, clean_rest, pool, interface):
+    """Only a REST provider answers with a redirect, so only its port looks at the first
+    byte of a connection. Every other port hands the connection to ``http.server`` at
+    once: the bytes of a handshake are a bad request line, with no history row."""
+    port = port_of(pool, "1", interface)
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        raw.sendall(b"\x16\x03\x01\x00\x05hello\r\n")
+        reply = b""
+        while piece := raw.recv(65536):
+            reply += piece
+    assert b"400" in reply
+    assert [row for row in _history(sim, status="tls_handshake") if row["pool"] == pool] == []
+    # The port still answers a request, and a second one on the same connection.
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "status", "query": "{ chainIdentifier }"})
+    for _ in range(2):
+        conn.request("POST", "/", body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 200

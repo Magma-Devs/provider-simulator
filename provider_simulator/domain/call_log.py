@@ -375,6 +375,8 @@ class CallLog:
                         for k, v in e.items()
                         if not k.startswith("_")
                     }
+                    if row["query"] is not None:
+                        row["query"] = {name: list(values) for name, values in row["query"].items()}
                     row["headers"] = e.get("_headers_json", "{}")
                     rows.append(row)
         if decode_headers:

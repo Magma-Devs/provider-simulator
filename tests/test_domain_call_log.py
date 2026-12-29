@@ -249,6 +249,16 @@ def test_a_reader_that_changes_headers_does_not_change_the_log():
     assert log.get_history()[0]["headers"] == {"X-Kept": "1"}
 
 
+def test_a_reader_that_changes_the_query_of_a_redirect_does_not_change_the_log():
+    log = _log()
+    entry = log.record_arrival("rest", "http", 18551)
+    log.record_redirect(entry, "/some/path", {"key": ["1"]}, 0, location="http://localhost/")
+    first = log.get_history()[0]
+    first["query"]["key"].append("vandalized")
+    first["query"]["new"] = ["added"]
+    assert log.get_history()[0]["query"] == {"key": ["1"]}
+
+
 def test_a_header_value_of_bytes_is_read_as_base64_text():
     # gRPC gives the value of a ``-bin`` metadata key as bytes. JSON has no
     # bytes, so the row holds the base64 text of the value.

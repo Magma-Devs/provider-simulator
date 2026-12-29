@@ -32,6 +32,8 @@ A ``redirect`` answers before the fault ladder with the reply of
 ``build_redirect`` (REST only; the default returns None and serves the request
 as usual), until the request has made its ``hops``: ``redirect_hop`` reads
 which hop a request is, and a hop past the last one is served normally. The
+latency, the corruption and the pause of the scenario apply to the redirect as
+to any reply (``_set_delivery``). The
 override key is the transport's ``method_key`` (JSON-RPC, Tendermint RPC and
 gRPC: the method name; REST: the (verb, template) route pair). The transports
 filter scopes per-method overrides the same way it scopes everything else in
@@ -225,7 +227,7 @@ class Listener(ABC):
         )
 
     def tls_handshake(self) -> None:
-        """Record a client that opened TLS on this plain HTTP endpoint, as a row of
+        """Record a client that opened TLS on this plain REST endpoint, as a row of
         the status ``tls_handshake`` with no method and no request id. The socket
         adapter calls it and closes the connection: a router that followed a REST
         redirect from http to https (the ``https`` target of ``redirect``) does
@@ -318,6 +320,7 @@ class Listener(ABC):
 
         # A redirect answers before any canned body, fault or content: the
         # provider sends the client elsewhere and says nothing about the request.
+        # The settings that say how a reply is delivered still apply to it.
         # A followed hop that has had all its redirects is served as the request
         # it repeats (redirect_hop), and its row records where it was sent.
         hop = self.redirect_hop(parsed)
@@ -326,12 +329,13 @@ class Listener(ABC):
             planned = self.build_redirect(parsed, redirect, request, (hop or 0) + 1)
             if planned is not None:
                 planned.latency_ms = latency
+                status_label = self._set_delivery(planned, "redirect", scenario)
                 location = planned.reply_headers.get("Location")
                 self.provider.log.record_redirect(entry, request.path, request.query, hop or 0, location=location)
                 self.provider.log.finalize(
                     entry,
                     method=self.request_method(parsed),
-                    status="redirect",
+                    status=status_label,
                     latency_ms=latency,
                     request_id=self.request_id(parsed),
                 )
@@ -381,11 +385,7 @@ class Listener(ABC):
         # rate_limit / error fault), scoped by the same transports filter the
         # fault ladder uses.
         if result.action == "respond" and targeted:
-            status_label = self.corrupt(result, status_label, scenario)
-            # A pause composes the same way and for the same reason: it changes
-            # how a body reaches the wire, not what the body says.
-            result.pause_at = scenario.get("pause_at")
-            result.pause_ms = scenario.get("pause_ms", 0) or 0
+            status_label = self._set_delivery(result, status_label, scenario)
 
         self.provider.log.finalize(
             entry,
@@ -419,6 +419,16 @@ class Listener(ABC):
         that needs more than the parsed fields."""
         chain = self.provider.pool.chain_object
         return chain.build_success(parsed, scenario, self.provider.quirks.snapshot(), self.endpoint.interface)
+
+    def _set_delivery(self, result: ServeResult, status_label: str, scenario: dict) -> str:
+        """Put the corruption and the pause of the scenario on a reply of a targeted
+        endpoint, and return the status label of its history row."""
+        status_label = self.corrupt(result, status_label, scenario)
+        # A pause composes the same way and for the same reason: it changes
+        # how a body reaches the wire, not what the body says.
+        result.pause_at = scenario.get("pause_at")
+        result.pause_ms = scenario.get("pause_ms", 0) or 0
+        return status_label
 
     def corrupt(self, result: ServeResult, status_label: str, scenario: dict) -> str:
         """Apply the corruption of the scenario to a reply of this endpoint, and

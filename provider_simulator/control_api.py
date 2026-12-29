@@ -338,11 +338,19 @@ def _a_redirect_no_endpoint_can_apply(provider: object, scenario_updates: dict) 
     """Refuse a ``redirect`` that would be stored and reach no reply.
 
     Only the REST listener answers with a redirect. A redirect on a provider with
-    no REST endpoint, or in a ``responses`` entry kept under a method name (a REST
-    route is a ``[verb, template]`` pair), would be stored, and each call would get
-    its normal reply: a test would read that as a router that followed it.
+    no REST endpoint, under a filter that targets none of its REST endpoints, or in
+    a ``responses`` entry kept under a method name (a REST route is a ``[verb,
+    template]`` pair), would be stored, and each call would get its normal reply: a
+    test would read that as a router that did not follow it.
+
+    Every field is read EFFECTIVELY, merged over what is already stored, for the
+    reason ``_a_pause_no_named_port_can_serve`` gives: a POST merges, so a redirect
+    set in one call and a filter moved off the REST endpoint in the next would slip
+    past a rule that read one request.
     """
-    responses = scenario_updates.get("responses")
+    stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
+    effective = {**stored, **scenario_updates}
+    responses = effective.get("responses")
     entries = responses.items() if isinstance(responses, dict) else ()
     redirected = [key for key, cfg in entries if isinstance(cfg, dict) and cfg.get("redirect")]
     by_method_name = [key for key in redirected if not isinstance(key, tuple)]
@@ -351,14 +359,18 @@ def _a_redirect_no_endpoint_can_apply(provider: object, scenario_updates: dict) 
             f"responses[{by_method_name[0]!r}] holds a redirect under a method name. Only a REST route "
             "redirects, and its entry is a [verb, template] pair"
         )
-    wants_redirect = bool(scenario_updates.get("redirect")) or bool(redirected)
+    if not effective.get("redirect") and not redirected:
+        return ""
+    if _a_filter_scenario_config_refuses(effective):
+        return ""
     endpoints = list(provider.endpoints)  # type: ignore[attr-defined]
-    if wants_redirect and not any(ep.interface == "rest" for ep in endpoints):
-        return (
-            f"redirect reaches no reply: only a REST endpoint answers with a redirect, and this provider "
-            f"serves {_endpoints_text(endpoints)}"
-        )
-    return ""
+    if any(ep.interface == "rest" and fault_policy.targets(effective, ep) for ep in endpoints):
+        return ""
+    return (
+        f"redirect reaches no reply: only a REST endpoint answers with a redirect, and with "
+        f"transports={effective.get('transports')!r} and ports={effective.get('ports')!r} this block "
+        f"targets none (the provider serves {_endpoints_text(endpoints)})"
+    )
 
 
 def _a_frozen_head_that_cannot_apply(provider: object, scenario_updates: dict) -> str:
@@ -563,7 +575,9 @@ def _normalise_responses(responses: object) -> object:
                 raise ValueError("per-method mode='error' not allowed; use error_stub or error")
             if cfg.get("mode") == "port_closed":
                 raise ValueError(_port_closed_per_method(method_name))
-            err = _a_per_method_mode_the_simulator_does_not_know(method_name, cfg)
+            err = _a_per_method_mode_the_simulator_does_not_know(method_name, cfg) or redirect_error(
+                cfg.get("redirect")
+            )
             if err:
                 raise ValueError(err)
             # Canned {status, body} override (entries keyed by a method name,
