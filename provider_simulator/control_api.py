@@ -92,6 +92,10 @@ def _bad_number(field_name: str, value: object) -> str:
         # _ports_the_provider_does_not_serve's. Named here so a reader does not
         # add a third, contradictory rule.
         return ""
+    if field_name == "blocks_behind":
+        # Negative is allowed: the provider is then ahead of the chain head.
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f"blocks_behind must be an integer, got {value!r}"
     if field_name in ("latency_ms", "pause_ms", "fail_first_n", "blocks"):
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return f"{field_name} must be a non-negative integer, got {value!r}"
@@ -411,7 +415,7 @@ def _an_earliest_block_that_cannot_apply(provider: object, scenario_updates: dic
     frozen = effective.get("frozen_head")
     heights = [earliest, effective.get("blocks_behind", 0)] + ([] if frozen is None else [frozen])
     if any(isinstance(height, bool) or not isinstance(height, int) for height in heights):
-        return ""  # a value of another type is not this rule's to refuse
+        return ""  # a value of another type is refused by the rule of its own field
     head = reported_head(provider.pool.chain_object.head.current(), effective)  # type: ignore[attr-defined]
     if earliest > head:
         return (
@@ -825,9 +829,7 @@ class ControlApi:
             # is the last line and not the place a request is refused: a refusal
             # here would leave the providers written before it changed.
             try:
-                provider.scenario.update(scenario_updates)
-                if quirks_updates:
-                    provider.quirks.update(quirks_updates)
+                provider.apply_settings(scenario_updates, quirks_updates)
             except ValueError as exc:
                 return 400, {"error": f"{provider.key}: {exc}"}
             wishes.extend(self._port_wishes(provider))
@@ -987,8 +989,7 @@ class ControlApi:
         wishes: list = []
         for provider in providers:
             if scenario:
-                provider.scenario.reset()
-                provider.quirks.reset()
+                provider.reset_settings()
                 provider.reset_fail()
                 provider.forget_executed()
                 wishes.extend(self._port_wishes(provider))
@@ -1273,11 +1274,13 @@ class ControlApi:
     def get_scenario(self) -> tuple[int, dict]:
         providers = {}
         for provider in self.registry.all_providers():
-            snap = provider.scenario.snapshot()
+            # Read together, so the reply never holds the scenario of one write
+            # beside the quirks of another.
+            snap, quirks = provider.settings()
             snap.pop("responses", None)  # write-only, like the flat /scenario (tuple keys, REST)
             # Quirks read back flat, exactly as they are written — one dict per
             # provider on the wire, no nesting.
-            snap.update(provider.quirks.snapshot())
+            snap.update(quirks)
             # Beside the fault settings, so a reader of this reply sees the
             # name the router reports rather than only a pool and a slot.
             snap["name"] = provider.name

@@ -114,6 +114,18 @@ def test_an_earliest_block_that_is_not_a_height_is_refused_and_writes_nothing(si
     assert _rpc(_P1, "eth_getBlockByNumber", ["earliest", False])["result"]["number"] == "0x0"
 
 
+@pytest.mark.parametrize("bad", [True, 1.5])
+def test_a_blocks_behind_that_is_not_an_integer_is_refused_beside_an_earliest_block(sim, bad):
+    # True counts as 1 in arithmetic, so it would put the reported head one block below the
+    # earliest block with no refusal.
+    status, body = _post(
+        sim["control"] + "/scenario",
+        {"providers": {"eth-sim:1": {"earliest_block": _head(_P1), "blocks_behind": bad}}},
+    )
+    assert status == 400 and "blocks_behind must be an integer" in body["error"], body
+    assert _rpc(_P1, "eth_getBlockByNumber", ["earliest", False])["result"]["number"] == "0x0"
+
+
 def test_a_provider_of_another_chain_refuses_the_quirk(sim):
     """A setting that no listener of that chain reads is refused, not stored."""
     status, body = _prune(sim, 10, key="btc-sim:1")

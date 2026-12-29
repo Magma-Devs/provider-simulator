@@ -252,7 +252,8 @@ class Listener(ABC):
         recorded_path = self.path_for_history(request)
         if recorded_path is not None:
             self.provider.log.record_path(entry, recorded_path)
-        scenario = self.provider.scenario.snapshot()
+        # Read together: the filters of the scenario say where a quirk applies.
+        scenario, quirks = self.provider.settings()
         # One stateful policy step per request: the transports filter plus the
         # fail_first_n window (consumed here, exactly once).
         targeted, mode = fault_policy.resolve_mode(scenario, self.endpoint, self.provider)
@@ -335,7 +336,7 @@ class Listener(ABC):
                 status, body = self.build_content(
                     parsed,
                     _content_scenario(scenario, targeted),
-                    _content_quirks(self.provider.quirks.snapshot(), targeted),
+                    _content_quirks(quirks, targeted),
                     request,
                 )
                 result = self.build_success(status, body)

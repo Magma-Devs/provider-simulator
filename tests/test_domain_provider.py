@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from provider_simulator.domain.endpoint import Endpoint
@@ -125,3 +127,27 @@ def test_two_providers_do_not_share_their_executed_digests():
     b = pool.add_provider("2", [Endpoint("graphql", "http", 19000)])
     a.remember_executed("d1", 1.0)
     assert b.executed_snapshot() == {}
+
+
+def test_a_reader_never_sees_the_scenario_of_one_write_beside_the_quirks_of_another():
+    # earliest_block is a quirk and its ports filter is a scenario field. A request that
+    # read the two apart, around a write, would answer as a pruned node at an address that
+    # the write keeps an archive node.
+    pool = Pool(name="eth-failover-twoaddr-sim", chain="eth")
+    p = pool.add_provider("1", [Endpoint("jsonrpc", "http", 18638), Endpoint("jsonrpc", "http", 18639)])
+    seen: list = []
+    reader = threading.Thread(target=lambda: seen.append(p.settings()))
+    write_quirks = p.quirks.update
+
+    def read_in_the_middle_of_the_write(updates):
+        reader.start()
+        reader.join(timeout=0.3)
+        assert seen == [], "the reader got the settings while only the scenario was written"
+        write_quirks(updates)
+
+    p.quirks.update = read_in_the_middle_of_the_write
+    p.apply_settings({"ports": [18638]}, {"earliest_block": 123})
+    reader.join(timeout=5)
+
+    scenario, quirks = seen[0]
+    assert (scenario["ports"], quirks["earliest_block"]) == ([18638], 123)

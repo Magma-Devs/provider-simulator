@@ -116,10 +116,32 @@ class Provider:
     # changes a fault in the middle of a read-after-write scenario keeps what ran.
     _executed: "OrderedDict[str, float]" = field(default_factory=OrderedDict, init=False, repr=False)
     _executed_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    # One write of the control API can set a scenario field and a quirk that belong
+    # together: the ``ports`` filter and ``earliest_block``. A request reads both under
+    # this lock, so it never gets the scenario of one write beside the quirks of another.
+    _settings_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
     def key(self) -> str:
         return f"{self.pool.name}:{self.pid}"
+
+    def settings(self) -> tuple[dict, dict]:
+        """The scenario and the quirks as one write left them: ``(scenario, quirks)``."""
+        with self._settings_lock:
+            return self.scenario.snapshot(), self.quirks.snapshot()
+
+    def apply_settings(self, scenario_updates: dict, quirks_updates: dict) -> None:
+        """Write the scenario and the quirks of one control request as one step."""
+        with self._settings_lock:
+            self.scenario.update(scenario_updates)
+            if quirks_updates:
+                self.quirks.update(quirks_updates)
+
+    def reset_settings(self) -> None:
+        """Put the scenario and the quirks back to their defaults as one step."""
+        with self._settings_lock:
+            self.scenario.reset()
+            self.quirks.reset()
 
     def consume_fail(self) -> int:
         """Increment and return the fail_first_n counter (targeted endpoints)."""
