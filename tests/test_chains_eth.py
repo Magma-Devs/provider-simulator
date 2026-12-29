@@ -1,3 +1,5 @@
+import pytest
+
 from provider_simulator.chains import CHAINS, chain_for
 from provider_simulator.chains.eth import EthChain
 from provider_simulator.domain.quirks import EthQuirks
@@ -375,6 +377,37 @@ def test_a_pruned_node_fails_a_state_read_below_its_earliest_block():
         for held in (recent, "latest", "earliest", {"blockNumber": recent}):
             _, body = chain.build_success({"id": 7, "method": method, "params": prefix + [held]}, sc, q)
             assert "error" not in body, f"{method} at {held!r} is a height the node holds"
+
+
+@pytest.mark.parametrize("scenario", [{}, {"blocks_behind": 7}, {"frozen_head": BASE - 3}], ids=str)
+@pytest.mark.parametrize("below_head", [0, 1, 2])
+def test_a_tag_and_the_number_it_stands_for_answer_the_same_on_a_pruned_node(scenario, below_head):
+    """`finalized` is one block below the head. On a node that keeps only its head that
+    block is gone, by its tag as by its number, in a block read and in a state read."""
+    head = scenario.get("frozen_head", BASE - scenario.get("blocks_behind", 0))
+    earliest = head - below_head
+    chain, _, q = _pruned(earliest)
+    config = ScenarioConfig()
+    config.update(scenario)
+    sc = config.snapshot()
+
+    def block(asked):
+        _, body = chain.build_success({"id": 1, "method": "eth_getBlockByNumber", "params": [asked, False]}, sc, q)
+        return None if body["result"] is None else int(body["result"]["number"], 16)
+
+    def balance(asked):
+        _, body = chain.build_success({"id": 1, "method": "eth_getBalance", "params": ["0x" + "a" * 40, asked]}, sc, q)
+        return body.get("error")
+
+    heights = {"latest": head, "safe": head, "finalized": head - 1, "earliest": earliest}
+    for tag, height in heights.items():
+        held = height >= earliest
+        assert block(tag) == block(hex(height)) == (height if held else None), tag
+        for asked in (tag, hex(height), {"blockNumber": tag}, {"blockNumber": hex(height)}):
+            assert balance(asked) == (None if held else ETH_ERROR_STUBS["pruned_state"]), (tag, asked)
+    # No block has this number yet, so only the tag has an answer.
+    assert block("pending") == head + 1
+    assert balance("pending") is None
 
 
 def test_an_eip1898_block_object_below_the_earliest_block_is_pruned_too():

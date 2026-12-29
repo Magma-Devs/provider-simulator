@@ -188,7 +188,7 @@ class JsonRpcWsListener(JsonRpcListener):
         super().__init__(provider, endpoint)
         self.subscriptions = subscriptions
 
-    def build_content(self, parsed: dict, scenario: dict, request: RawRequest) -> tuple[int, object]:
+    def build_content(self, parsed: dict, scenario: dict, quirks: dict, request: RawRequest) -> tuple[int, object]:
         """The success content of one frame. A subscribe frame registers a
         subscription on the connection of the request, and an unsubscribe
         frame removes one. The listener asks no chain for these two, so a
@@ -196,7 +196,7 @@ class JsonRpcWsListener(JsonRpcListener):
         gets the content of the chain."""
         method = parsed.get("method")
         if method not in stubs_ws.SUBSCRIBE_METHODS and method not in stubs_ws.UNSUBSCRIBE_METHODS:
-            return super().build_content(parsed, scenario, request)
+            return super().build_content(parsed, scenario, quirks, request)
 
         connection = request.connection
         if not isinstance(connection, WsConnection):

@@ -88,14 +88,14 @@ class GraphQLListener(Listener):
     def build_success(self, status: int, body: object) -> ServeResult:
         return ServeResult(action="respond", status=status, body=body)
 
-    def build_content(self, parsed: dict, scenario: dict, request: RawRequest) -> tuple[int, object]:
+    def build_content(self, parsed: dict, scenario: dict, quirks: dict, request: RawRequest) -> tuple[int, object]:
         # The chain reads the transactions that this provider ran, and it reports
         # the ones that it ran now. The listener keeps the memory, because the
         # chain is one object for every provider.
         now = time.time()
         parsed["executed_at"] = self.provider.executed_snapshot()
         parsed["now"] = now
-        status, body = super().build_content(parsed, scenario, request)
+        status, body = super().build_content(parsed, scenario, quirks, request)
         for digest in parsed.get("executed_now", ()):
             self.provider.remember_executed(digest, now)
         return status, body

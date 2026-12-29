@@ -32,8 +32,9 @@ Method-specific behaviour:
   indexed ones (``partial``).
 - The ``earliest_block`` quirk models a pruned node. ``earliest`` resolves to
   that height instead of block 0, ``eth_getBlockByNumber`` answers ``null`` for
-  a numeric block below it, and a state read (``_STATE_READ_BLOCK_PARAM``) at a
-  height below it answers geth's ``missing trie node``. The router's archive
+  a block below it, and a state read (``_STATE_READ_BLOCK_PARAM``) at a height
+  below it answers geth's ``missing trie node``. A tag is compared by the height
+  it stands for, so it answers as that number does. The router's archive
   check asks for ``earliest`` and expects block 0, so it fails; every other
   check, and every relay at a recent height, is answered as before. A
   per-method ``error`` still wins, and the quirk wins over a per-method
@@ -97,16 +98,33 @@ _STATE_READ_BLOCK_PARAM = {
 }
 
 
-def _block_param_height(raw: object, earliest: int) -> int | None:
-    """The height a block parameter names, or None when it names no fixed height.
+def _tag_heights(head: int, earliest: int | None) -> dict[str, int]:
+    """The height that each named block tag stands for, on a provider at ``head``.
 
-    A number and ``earliest`` name one. The other tags name the head, which a
-    pruned node always holds. An EIP-1898 object names one through its
-    ``blockNumber``; one with a ``blockHash`` names none that this chain can read."""
-    if raw == "earliest":
-        return earliest
+    ``earliest`` is the earliest block of a pruned node, or None for an archive
+    node. A block reply and a state read both take their tags from here, so a tag
+    cannot name one height in the one and another height in the other."""
+    return {
+        "latest": head,
+        "earliest": 0 if earliest is None else earliest,
+        "pending": head + 1,
+        "safe": head,
+        # No block comes before block 0, so a provider frozen at block 0
+        # reports block 0 as finalized too.
+        "finalized": max(head - 1, 0),
+    }
+
+
+def _block_param_height(raw: object, tags: dict[str, int]) -> int | None:
+    """The height a block parameter names, or None when it names none.
+
+    ``tags`` gives the height of a named tag. An EIP-1898 object names a height
+    through its ``blockNumber``; one with a ``blockHash`` names none that this
+    chain can read."""
     if isinstance(raw, dict):
         raw = raw.get("blockNumber")
+    if isinstance(raw, str) and raw in tags:
+        return tags[raw]
     return _parse_block_number(raw)
 
 
@@ -156,33 +174,26 @@ class EthChain(Chain):
                 "error": err,
             }
 
-        earliest = quirks.get("earliest_block")
-        position = _STATE_READ_BLOCK_PARAM.get(method)
-        if earliest is not None and position is not None and isinstance(params, list) and len(params) > position:
-            height = _block_param_height(params[position], earliest)
-            if height is not None and height < earliest:
-                return 200, {"jsonrpc": "2.0", "id": req_id, "error": self.error_stub("pruned_state")}
-
-        result = method_cfg.get("result", ETH_METHOD_DEFAULTS.get(method, "0x1"))
         # One read of the head per request, so every method of the reply sees the
         # same height while the head advances at a rate.
         head = self.head.current()
         effective_head = reported_head(head, scenario)
+        earliest = quirks.get("earliest_block")
+        tags = _tag_heights(effective_head, earliest)
+
+        position = _STATE_READ_BLOCK_PARAM.get(method)
+        if earliest is not None and position is not None and isinstance(params, list) and len(params) > position:
+            height = _block_param_height(params[position], tags)
+            if height is not None and height < earliest:
+                return 200, {"jsonrpc": "2.0", "id": req_id, "error": self.error_stub("pruned_state")}
+
+        result = method_cfg.get("result", ETH_METHOD_DEFAULTS.get(method, "0x1"))
 
         if method == "eth_blockNumber" and "result" not in method_cfg:
             result = _hex_upper(effective_head)
 
         if method == "eth_getBlockByNumber" and isinstance(result, dict) and params:
-            effective_latest = _hex_upper(effective_head)
-            named = {
-                "latest": effective_latest,
-                "earliest": "0x0" if earliest is None else _hex_upper(earliest),
-                "pending": _hex_upper(effective_head + 1),
-                "safe": effective_latest,
-                # No block comes before block 0, so a provider frozen at block 0
-                # reports block 0 as finalized too.
-                "finalized": _hex_upper(max(effective_head - 1, 0)),
-            }
+            named = {tag: _hex_upper(height) for tag, height in tags.items()}
             # Only a NUMERIC parameter can be above the head. Every named tag is
             # already resolved against the shifted height, so "latest" on a
             # provider that is behind means that provider's latest, not the
@@ -206,11 +217,12 @@ class EthChain(Chain):
             if effective_head != head and isinstance(params[0], (str, int)):
                 requested = _parse_block_number(params[0])
                 above_head = requested is not None and requested > effective_head
-            # A pruned node no longer holds a block below its earliest one. Only a
-            # number can name one: ``earliest`` itself resolves to that block.
+            # A pruned node no longer holds a block below its earliest one. A tag is
+            # compared by its height, as in a state read: ``finalized`` is one block
+            # below the head, so it is gone from a node that keeps only its head.
             pruned = False
             if earliest is not None and isinstance(params[0], (str, int)):
-                requested = _parse_block_number(params[0])
+                requested = _block_param_height(params[0], tags)
                 pruned = requested is not None and requested < earliest
             if above_head or pruned:
                 # HTTP 200, no error field. Above the head that is the false-gap

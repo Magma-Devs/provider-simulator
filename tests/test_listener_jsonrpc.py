@@ -220,7 +220,7 @@ class _OwnContentListener(JsonRpcListener):
         super().__init__(provider, endpoint)
         self.asked = []
 
-    def build_content(self, parsed, scenario, request):
+    def build_content(self, parsed, scenario, quirks, request):
         self.asked.append((parsed, request))
         return 200, {"jsonrpc": "2.0", "id": 5, "result": "own content"}
 
@@ -305,6 +305,26 @@ def test_a_frozen_head_reaches_only_the_address_its_ports_filter_names():
 
     assert int(_serve(frozen_door, "eth_blockNumber").body["result"], 16) == head - 3
     assert int(_serve(moving_door, "eth_blockNumber").body["result"], 16) == head, "the other address moved too"
+
+
+def test_a_pruned_node_reaches_only_the_address_its_ports_filter_names():
+    """`earliest_block` obeys the filters of the block as a frozen head does. The log
+    lag is a quirk too, and it reaches every address of the provider, filter or not."""
+    first, second = Endpoint("jsonrpc", "http", 18638), Endpoint("jsonrpc", "http", 18639)
+    provider = Pool(name="eth-failover-twoaddr-sim", chain="eth").add_provider("1", [first, second])
+    pruned_door, archive_door = JsonRpcListener(provider, first), JsonRpcListener(provider, second)
+    logs = [{"blockNumber": "0x10"}]
+    provider.scenario.update({"ports": [18638], "responses": {"eth_getLogs": {"result": logs}}})
+    provider.quirks.update({"earliest_block": 5_000, "logs_indexed_up_to": 1})
+
+    def earliest_of(door):
+        return int(_serve(door, "eth_getBlockByNumber", ["earliest", False]).body["result"]["number"], 16)
+
+    assert earliest_of(pruned_door) == 5_000
+    assert earliest_of(archive_door) == 0, "the block does not name this address, so it is an archive node"
+    assert provider.quirks.snapshot()["earliest_block"] == 5_000, "the live config is not changed"
+    for door in (pruned_door, archive_door):
+        assert _serve(door, "eth_getLogs", [{"toBlock": "latest"}]).body["result"] == [], "the log lag has no filter"
 
 
 # ── a Solana provider answers the slot of the commitment through the listener ─

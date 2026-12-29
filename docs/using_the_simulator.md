@@ -258,13 +258,29 @@ curl -s "$SIM_CONTROL_URL/history" | python3 -m json.tool
 
 ### A pruned node — provider 1 keeps only recent history (Ethereum)
 
-The quirk `earliest_block` makes an Ethereum provider a pruned node. `earliest` resolves to that height instead of block 0. `eth_getBlockByNumber` answers `null` for a block below it. A state read below it (`eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas`, `eth_getStorageAt`, `eth_getProof`) answers `{"code": -32000, "message": "missing trie node"}`. Every recent height is answered as before. The router's archive check asks for `earliest` and expects block 0, so a router that verifies the provider refuses its archive extension and keeps it for everything else. A height within the base check's minimum distance of the head (128 blocks on ETH1) fails that check too. `null` turns the quirk off, and so does a reset. The TTL sweep resets the scenario of an idle provider and never its quirks, so the quirk lasts as long as a test needs it, past the router's 15-minute epoch.
+The quirk `earliest_block` makes an Ethereum provider a pruned node. `earliest` resolves to that height instead of block 0. `eth_getBlockByNumber` answers `null` for a block below it. A state read below it (`eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas`, `eth_getStorageAt`, `eth_getProof`) answers `{"code": -32000, "message": "missing trie node"}`. A tag is read as the height it stands for, so `finalized` (one block below the head) is gone from a node that keeps only its head. Every recent height is answered as before, and so is every other method, such as `eth_getLogs`, `eth_getBlockReceipts` and `debug_traceTransaction`. The router's archive check asks for `earliest` and expects block 0, so a router that verifies the provider refuses its archive extension and keeps it for everything else. A height within the base check's minimum distance of the head (128 blocks on ETH1) fails that check too. `null` turns the quirk off, and so does a reset.
+
+A height above the head that the provider reports is refused with 400, because `earliest` would be higher than `latest`. The head itself is allowed. `blocks_behind` and `frozen_head` choose that head, so one that moves it below a stored `earliest_block` is refused too.
 
 ```bash
 curl -s -X POST "$SIM_CONTROL_URL/scenario" -H "Content-Type: application/json" -d '{"providers":{"eth-sim:1":{"earliest_block":19999000}}}'
 curl -s -X POST "http://127.0.0.1:18545" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["earliest",false],"id":1}'
 # → "number": "0x1312918"
 ```
+
+The `transports` and `ports` filters of the block name the endpoints that are pruned, `http` and `ws` alike. Each other endpoint of the provider stays an archive node. With no filter, every endpoint is pruned. A filter that names no endpoint of the provider is refused with 400. `eth-failover-twoaddr-sim:1` serves two addresses, and this makes the first one alone a pruned node:
+
+```bash
+curl -s -X POST "$SIM_CONTROL_URL/scenario" -H "Content-Type: application/json" -d '{"providers":{"eth-failover-twoaddr-sim:1":{"earliest_block":19999000,"ports":[18638]}}}'
+curl -s -X POST "http://127.0.0.1:18638" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["earliest",false],"id":1}'
+# → "number": "0x1312918"
+curl -s -X POST "http://127.0.0.1:18639" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["earliest",false],"id":1}'
+# → "number": "0x0"
+```
+
+A provider has one pair of filters, and they scope its fault mode and its pruned node together. A later call that changes `ports` moves both. To turn the pruned node off and clear its filter, send `{"earliest_block":null,"ports":null}`.
+
+The TTL sweep resets the scenario of an idle provider and never its quirks. It skips a provider whose `mode` is `success`, so a pruned node with no fault mode keeps its quirk and its filters as long as a test needs them, past the router's 15-minute epoch. A provider that also has a fault mode is reverted: the mode and the filters are gone and `earliest_block` stays, so the provider is then pruned at every address.
 
 ### Two providers down — only provider 3 healthy
 

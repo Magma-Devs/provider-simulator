@@ -23,6 +23,7 @@ from provider_simulator.build_info import build_info
 from provider_simulator.cache_sim import DEFAULT_MODE as DEFAULT_CACHE_MODE
 from provider_simulator.cache_sim import CacheEntry, CacheSimRegistry, UnknownMode
 from provider_simulator.chains import CHAINS, Chain
+from provider_simulator.chains.base import reported_head
 from provider_simulator.domain.call_log import decode_row_headers
 from provider_simulator.domain.endpoint import INTERFACES, TRANSPORTS
 from provider_simulator.domain.registry import Registry
@@ -138,27 +139,6 @@ def _ports_the_provider_does_not_serve(provider: object, scenario_updates: dict)
             f"ports {unknown} are not served by this provider; it serves {sorted(served)}. "
             "A filter that matches no endpoint applies no fault, so the provider would "
             "answer normally and the request would look like it had worked"
-        )
-    return ""
-
-
-def _quirk_ports_the_provider_does_not_serve(provider: object, quirks_updates: dict) -> str:
-    """Refuse ``earliest_block_ports`` naming an address this provider does not serve.
-
-    The same reason as for the ``ports`` filter: EthQuirks checks the shape of the
-    list and holds no endpoints. A port the provider does not serve would make the
-    pruned node apply nowhere, and a test would read an archive node where it set
-    a pruned one.
-    """
-    ports = quirks_updates.get("earliest_block_ports")
-    if not ports or not isinstance(ports, list):
-        return ""  # the shape is EthQuirks's to judge, in quirks.check below
-    served = [ep.port for ep in provider.endpoints]  # type: ignore[attr-defined]
-    unknown = [p for p in ports if p not in served]
-    if unknown:
-        return (
-            f"earliest_block_ports {unknown} are not served by this provider; it serves "
-            f"{sorted(served)}. The pruned node would apply at no address"
         )
     return ""
 
@@ -354,6 +334,21 @@ def _a_canned_body_no_endpoint_can_serve(provider: object, scenario_updates: dic
     return ""
 
 
+def _a_filter_that_targets_no_endpoint(provider: object, effective: dict, field_name: str) -> str:
+    """Refuse ``field_name`` when the filters of ``effective`` target none of the
+    provider's endpoints: the value would be stored and would reach no reply."""
+    if _a_filter_scenario_config_refuses(effective):
+        return ""
+    endpoints = list(provider.endpoints)  # type: ignore[attr-defined]
+    if any(fault_policy.targets(effective, ep) for ep in endpoints):
+        return ""
+    return (
+        f"{field_name} cannot apply: with transports={effective.get('transports')!r} and "
+        f"ports={effective.get('ports')!r} this block targets no endpoint (the provider serves "
+        f"{_endpoints_text(endpoints)}). It would be stored and would reach no reply"
+    )
+
+
 def _a_frozen_head_that_cannot_apply(provider: object, scenario_updates: dict) -> str:
     """Refuse a ``frozen_head`` that would be stored, echoed by GET /scenario, and
     reach no reply.
@@ -390,16 +385,40 @@ def _a_frozen_head_that_cannot_apply(provider: object, scenario_updates: dict) -
             f"frozen_head cannot apply: the {chain} chain does not read it, so the provider would keep "
             "answering the moving head"
         )
-    if _a_filter_scenario_config_refuses(effective):
+    return _a_filter_that_targets_no_endpoint(provider, effective, "frozen_head")
+
+
+def _an_earliest_block_that_cannot_apply(provider: object, scenario_updates: dict, quirks_updates: dict) -> str:
+    """Refuse an ``earliest_block`` that no node could have, or that reaches no reply.
+
+    Two cases need the provider, so EthQuirks cannot judge them: a height above the
+    head that the provider reports, because its ``earliest`` would then be higher
+    than its ``latest``; and a filter that targets none of the provider's endpoints,
+    because the provider would answer as an archive node where a test set a pruned
+    one.
+
+    Every field is read EFFECTIVELY, merged over what is already stored, for the
+    reason ``_a_pause_no_named_port_can_serve`` gives. So a ``blocks_behind`` or a
+    ``frozen_head`` that moves the head below a stored ``earliest_block`` is refused
+    too. Only a write is checked: the time-to-live sweep can still lower the head
+    below it, when it clears a ``blocks_behind`` or a ``frozen_head`` that had raised
+    the head.
+    """
+    earliest = {**provider.quirks.snapshot(), **quirks_updates}.get("earliest_block")  # type: ignore[attr-defined]
+    effective = {**provider.scenario.snapshot(), **scenario_updates}  # type: ignore[attr-defined]
+    if earliest is None:
         return ""
-    endpoints = list(provider.endpoints)  # type: ignore[attr-defined]
-    if any(fault_policy.targets(effective, ep) for ep in endpoints):
-        return ""
-    return (
-        f"frozen_head cannot apply: with transports={effective.get('transports')!r} and "
-        f"ports={effective.get('ports')!r} this block targets no endpoint (the provider serves "
-        f"{_endpoints_text(endpoints)}). It would be stored and would reach no reply"
-    )
+    frozen = effective.get("frozen_head")
+    heights = [earliest, effective.get("blocks_behind", 0)] + ([] if frozen is None else [frozen])
+    if any(isinstance(height, bool) or not isinstance(height, int) for height in heights):
+        return ""  # a value of another type is not this rule's to refuse
+    head = reported_head(provider.pool.chain_object.head.current(), effective)  # type: ignore[attr-defined]
+    if earliest > head:
+        return (
+            f"earliest_block={earliest} is above {head}, the head that this provider reports. A pruned node "
+            "holds its own head, so its earliest block is at the head or below it"
+        )
+    return _a_filter_that_targets_no_endpoint(provider, effective, "earliest_block")
 
 
 # The fields that only the GraphQL listener reads, each with the value that it has
@@ -762,7 +781,6 @@ class ControlApi:
                     }
             err = (
                 _ports_the_provider_does_not_serve(provider, scenario_updates)
-                or _quirk_ports_the_provider_does_not_serve(provider, quirks_updates)
                 or _a_pause_no_named_port_can_serve(provider, scenario_updates)
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_headers")
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_trailers")
@@ -771,6 +789,7 @@ class ControlApi:
                 or _a_graphql_field_no_endpoint_can_apply(provider, scenario_updates)
                 or _a_canned_body_no_endpoint_can_serve(provider, scenario_updates)
                 or _a_frozen_head_that_cannot_apply(provider, scenario_updates)
+                or _an_earliest_block_that_cannot_apply(provider, scenario_updates, quirks_updates)
             )
             if err:
                 return 400, {"error": f"{key}: {err}"}
