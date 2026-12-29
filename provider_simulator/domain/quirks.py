@@ -45,7 +45,9 @@ class EthQuirks(Quirks):
     state read at a height below it answers ``missing trie node``. None, the
     default, is an archive node: ``earliest`` is block 0 and every height is
     served. A router's archive check asks for ``earliest`` and expects block 0, so
-    any value above 0 fails it.
+    any value above 0 fails it. The base pruning check of the spec asks for a
+    minimum distance between ``earliest`` and the head (128 blocks on ETH1), so a
+    height within that distance of the head fails that check too.
 
     ``earliest_block`` obeys the ``transports`` and ``ports`` filters of the scenario
     block, as ``frozen_head`` does (``_content_quirks`` in ``listeners/base.py``). A

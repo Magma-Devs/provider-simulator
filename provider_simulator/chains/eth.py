@@ -35,8 +35,11 @@ Method-specific behaviour:
   a block below it, and a state read (``_STATE_READ_BLOCK_PARAM``) at a height
   below it answers geth's ``missing trie node``. A tag is compared by the height
   it stands for, so it answers as that number does. The router's archive
-  check asks for ``earliest`` and expects block 0, so it fails; every other
-  check, and every relay at a recent height, is answered as before. A
+  check asks for ``earliest`` and expects block 0, so it fails. The base
+  pruning check of the spec asks for a minimum distance between ``earliest``
+  and the head (128 blocks on ETH1), so a height within that distance of the
+  head fails that check too. Every other check, and every relay at a recent
+  height, is answered as before. A
   per-method ``error`` still wins, and the quirk wins over a per-method
   ``result``: a pruned node has no state to answer an old height with.
 """
