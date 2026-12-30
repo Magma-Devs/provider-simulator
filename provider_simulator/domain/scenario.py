@@ -199,13 +199,6 @@ class ScenarioConfig(IntrospectiveConfig):
 
     _RATE_LIMIT_STYLES = ("status", "body")
 
-    # The most bytes that the type names and the values of ``reply_status_details``
-    # hold together. The gRPC library of a caller drops trailing metadata above
-    # its limit and says nothing: measured, a trailer of 16,030 bytes arrived
-    # and one of 20,030 bytes did not. 8,192 bytes is the size that every gRPC
-    # library takes by default.
-    _STATUS_DETAILS_MAX_BYTES = 8192
-
     def _validate(self, cfg: dict) -> None:
         self._validate_transports(cfg)
         self._validate_ports(cfg)
@@ -215,8 +208,24 @@ class ScenarioConfig(IntrospectiveConfig):
         self._validate_chosen(cfg, "reply_headers")
         self._validate_chosen(cfg, "reply_trailers")
         self._validate_status_details(cfg)
+        self._validate_error_message(cfg)
         self._validate_reply_encoding(cfg)
         self._validate_frozen_head(cfg)
+
+    def _validate_error_message(self, cfg: dict) -> None:
+        """Refuse an ``error_message`` that UTF-8 cannot hold.
+
+        The text goes out as the text of a gRPC status and inside its details.
+        A text with a lone surrogate cannot be written, so the call would end
+        with another status than the one the scenario names.
+        """
+        message = cfg.get("error_message")
+        if not isinstance(message, str):
+            return
+        try:
+            message.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(f"error_message must be text that UTF-8 can hold, got {message!r}") from None
 
     def _validate_status_details(self, cfg: dict) -> None:
         """Refuse status details that could not be sent as they are written.
@@ -232,7 +241,6 @@ class ScenarioConfig(IntrospectiveConfig):
             return
         if not isinstance(details, list):
             raise ValueError(f"reply_status_details must be a list of entries, or null, got {details!r}")
-        size = 0
         for entry in details:
             if not isinstance(entry, dict):
                 raise ValueError(f"reply_status_details: an entry must be an object, got {entry!r}")
@@ -246,7 +254,7 @@ class ScenarioConfig(IntrospectiveConfig):
             if not isinstance(type_url, str) or not type_url:
                 raise ValueError(f"reply_status_details: type_url must be text that is not empty, got {type_url!r}")
             try:
-                size += len(type_url.encode("utf-8"))
+                type_url.encode("utf-8")
             except UnicodeEncodeError:
                 raise ValueError(
                     f"reply_status_details: type_url must be text that UTF-8 can hold, got {type_url!r}"
@@ -256,15 +264,9 @@ class ScenarioConfig(IntrospectiveConfig):
             try:
                 if not isinstance(value, str):
                     raise binascii.Error
-                size += len(base64.b64decode(value, validate=True))
+                base64.b64decode(value, validate=True)
             except ValueError:  # binascii.Error, and the error for text that is not ASCII
                 raise ValueError(f"reply_status_details: value_base64 must be base64 text, got {value!r}") from None
-        if size > self._STATUS_DETAILS_MAX_BYTES:
-            raise ValueError(
-                f"reply_status_details holds {size} bytes of type names and values, and the limit is "
-                f"{self._STATUS_DETAILS_MAX_BYTES}: a gRPC library drops trailing metadata that is too "
-                "large, so the details would reach no caller"
-            )
         transports = cfg.get("transports")
         if details and transports is not None and "http2" not in transports:
             raise ValueError(
