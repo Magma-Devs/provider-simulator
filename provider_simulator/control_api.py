@@ -253,6 +253,52 @@ def _chosen_metadata_no_endpoint_can_send(provider: object, scenario_updates: di
     )
 
 
+# The modes under which no reply with a body goes out, so nothing could be
+# compressed: ``down`` sends a bodiless 503, ``hang`` and ``port_closed`` send
+# nothing, and ``drop_connection`` cuts the reply.
+_MODES_WITH_NO_BODY_TO_COMPRESS = ("down", "hang", "drop_connection", "port_closed")
+
+
+def _a_reply_encoding_that_cannot_apply(provider: object, scenario_updates: dict) -> str:
+    """Refuse ``reply_encoding="gzip"`` beside a setting that would defeat it.
+
+    Everything is read EFFECTIVELY, merged over what is already stored, for the
+    reason ``_a_pause_no_named_port_can_serve`` gives: a POST merges by field,
+    so gzip set in one call and the other setting in the next would slip past a
+    rule that read one request. Three settings defeat it:
+
+    - a mode that sends no body. The value would be stored, echoed, and reach
+      no reply;
+    - ``pause_at``. A held reply is one decision of this simulator, and the
+      compressed bytes of a body held part way are not a case a test asked for;
+    - a chosen ``Content-Encoding`` in ``reply_headers``. A chosen header
+      replaces the simulator's own header of that name, so the gzip bytes would
+      go out under another label.
+    """
+    stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
+    effective = {**stored, **scenario_updates}
+    if effective.get("reply_encoding") != "gzip":
+        return ""
+    mode = effective.get("mode")
+    if mode in _MODES_WITH_NO_BODY_TO_COMPRESS:
+        return (
+            f"reply_encoding='gzip' cannot apply with mode={mode!r}: that mode sends no reply body, "
+            "so nothing would be compressed. Set reply_encoding back to null, or use a mode that answers"
+        )
+    if effective.get("pause_at"):
+        return (
+            f"reply_encoding='gzip' cannot apply with pause_at={effective['pause_at']!r}: a held reply "
+            "is written in two parts, and this simulator sends a compressed body whole"
+        )
+    headers = effective.get("reply_headers")
+    if isinstance(headers, dict) and any(str(name).lower() == "content-encoding" for name in headers):
+        return (
+            "reply_encoding='gzip' cannot apply with a chosen Content-Encoding in reply_headers: "
+            "the simulator writes that header for the coding it applied, and the chosen one would replace it"
+        )
+    return ""
+
+
 def _an_invalid_json_no_endpoint_can_apply(provider: object, scenario_updates: dict) -> str:
     """Refuse ``corruption_mode="invalid_json"`` for a provider that has only
     gRPC endpoints.
@@ -792,6 +838,7 @@ class ControlApi:
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_trailers")
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_status_details")
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_encoding")
+                or _a_reply_encoding_that_cannot_apply(provider, scenario_updates)
                 or _an_invalid_json_no_endpoint_can_apply(provider, scenario_updates)
                 or _an_invalid_proto_no_endpoint_can_apply(provider, scenario_updates)
                 or _a_graphql_field_no_endpoint_can_apply(provider, scenario_updates)

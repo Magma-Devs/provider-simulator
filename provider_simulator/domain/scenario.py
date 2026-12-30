@@ -199,6 +199,13 @@ class ScenarioConfig(IntrospectiveConfig):
 
     _RATE_LIMIT_STYLES = ("status", "body")
 
+    # The most bytes that the type names and the values of ``reply_status_details``
+    # hold together. The gRPC library of a caller drops trailing metadata above
+    # its limit and says nothing: measured, a trailer of 16,030 bytes arrived
+    # and one of 20,030 bytes did not. 8,192 bytes is the size that every gRPC
+    # library takes by default.
+    _STATUS_DETAILS_MAX_BYTES = 8192
+
     def _validate(self, cfg: dict) -> None:
         self._validate_transports(cfg)
         self._validate_ports(cfg)
@@ -225,6 +232,7 @@ class ScenarioConfig(IntrospectiveConfig):
             return
         if not isinstance(details, list):
             raise ValueError(f"reply_status_details must be a list of entries, or null, got {details!r}")
+        size = 0
         for entry in details:
             if not isinstance(entry, dict):
                 raise ValueError(f"reply_status_details: an entry must be an object, got {entry!r}")
@@ -237,13 +245,26 @@ class ScenarioConfig(IntrospectiveConfig):
             type_url = entry.get("type_url")
             if not isinstance(type_url, str) or not type_url:
                 raise ValueError(f"reply_status_details: type_url must be text that is not empty, got {type_url!r}")
+            try:
+                size += len(type_url.encode("utf-8"))
+            except UnicodeEncodeError:
+                raise ValueError(
+                    f"reply_status_details: type_url must be text that UTF-8 can hold, got {type_url!r}"
+                ) from None
+            # A missing value is a detail with no bytes.
             value = entry.get("value_base64", "")
             try:
                 if not isinstance(value, str):
                     raise binascii.Error
-                base64.b64decode(value, validate=True)
-            except binascii.Error:
+                size += len(base64.b64decode(value, validate=True))
+            except ValueError:  # binascii.Error, and the error for text that is not ASCII
                 raise ValueError(f"reply_status_details: value_base64 must be base64 text, got {value!r}") from None
+        if size > self._STATUS_DETAILS_MAX_BYTES:
+            raise ValueError(
+                f"reply_status_details holds {size} bytes of type names and values, and the limit is "
+                f"{self._STATUS_DETAILS_MAX_BYTES}: a gRPC library drops trailing metadata that is too "
+                "large, so the details would reach no caller"
+            )
         transports = cfg.get("transports")
         if details and transports is not None and "http2" not in transports:
             raise ValueError(
@@ -254,37 +275,23 @@ class ScenarioConfig(IntrospectiveConfig):
     def _validate_reply_encoding(self, cfg: dict) -> None:
         """Refuse a ``reply_encoding`` that is not gzip, or that could not apply.
 
-        Like a pause, only combinations that arrive in the SAME update are
-        checked. The body is compressed whole, so a reply that is cut
-        (``drop_connection``) or held part way (``pause_at``) has no defined
-        compressed form, and both are refused. A chosen ``Content-Encoding``
-        header would name the coding a second time.
+        Only the value itself and the ``transports`` filter are judged here.
+        What gzip cannot be combined with (a mode that sends no body, a pause, a
+        chosen ``Content-Encoding`` header) is judged by the control API, which
+        reads what is stored together with the update:
+        ``_a_reply_encoding_that_cannot_apply`` in ``control_api.py``. A check
+        of one update alone would let the same pair through in two calls.
         """
         encoding = cfg.get("reply_encoding")
         if encoding is None:
             return
         if encoding != "gzip":
             raise ValueError(f"reply_encoding must be 'gzip' or null, got {encoding!r}")
-        if cfg.get("pause_at"):
-            raise ValueError(
-                f"reply_encoding='gzip' cannot apply with pause_at={cfg['pause_at']!r}: a held reply "
-                "is written in two parts, and the compressed body is written whole"
-            )
-        if cfg.get("mode") == "drop_connection":
-            raise ValueError(
-                "reply_encoding='gzip' cannot apply with mode='drop_connection': a reply that is cut "
-                "has no whole body to compress"
-            )
         transports = cfg.get("transports")
         if transports is not None and "http" not in transports:
             raise ValueError(
                 f"reply_encoding='gzip' cannot apply with transports={transports!r}: only the HTTP adapter "
                 "('http') compresses a body. A WebSocket frame and a gRPC reply do not change"
-            )
-        if any(str(name).lower() == "content-encoding" for name in (cfg.get("reply_headers") or {})):
-            raise ValueError(
-                "reply_encoding='gzip' cannot apply with a chosen Content-Encoding in reply_headers: "
-                "the simulator writes that header for the coding it applied"
             )
 
     def _validate_frozen_head(self, cfg: dict) -> None:

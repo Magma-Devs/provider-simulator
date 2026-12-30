@@ -2186,3 +2186,32 @@ def test_a_reply_setting_on_a_block_that_reaches_no_endpoint_that_writes_it_is_4
     assert key in resp["error"] and f"{field_name} cannot apply" in resp["error"], resp
     _, scen = api.get_scenario()
     assert scen["providers"][key][field_name] is None
+
+
+@pytest.mark.parametrize(
+    "calls, words",
+    [
+        pytest.param(
+            [{"reply_encoding": "gzip"}, {"reply_headers": {"Content-Encoding": "br"}}],
+            "chosen Content-Encoding",
+            id="a-chosen-coding-header-in-a-later-call",
+        ),
+        pytest.param([{"reply_encoding": "gzip"}, {"mode": "down"}], "sends no reply body", id="a-mode-with-no-body"),
+        pytest.param(
+            [{"pause_at": "mid_body", "pause_ms": 5}, {"reply_encoding": "gzip"}], "pause_at", id="a-pause-set-before"
+        ),
+    ],
+)
+def test_gzip_beside_a_stored_setting_that_defeats_it_is_400(calls, words):
+    """A POST merges by field, so the two settings can come in two calls. The
+    second call is refused, and what the first call stored stays."""
+    api = _api()
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": calls[0]}})
+    assert st == 200, resp
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": calls[1]}})
+    assert st == 400, f"the second call must be refused, got {st}: {resp}"
+    assert words in resp["error"], resp
+    _, scen = api.get_scenario()
+    stored = scen["providers"]["eth-sim:1"]
+    for name, value in calls[0].items():
+        assert stored[name] == value, f"{name} of the first call must stay stored: {stored}"
