@@ -212,6 +212,8 @@ def _a_filter_scenario_config_refuses(effective: dict) -> bool:
 _WRITERS_OF_CHOSEN = {
     "reply_headers": (TRANSPORTS, "every endpoint writes them"),
     "reply_trailers": (("http2",), "only a gRPC endpoint ('http2') writes them"),
+    "reply_status_details": (("http2",), "only a gRPC endpoint ('http2') writes them"),
+    "reply_encoding": (("http",), "only an HTTP endpoint ('http') compresses a body"),
 }
 
 
@@ -234,8 +236,8 @@ def _chosen_metadata_no_endpoint_can_send(provider: object, scenario_updates: di
     stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
     effective = {**stored, **scenario_updates}
     chosen = effective.get(field_name)
-    if not chosen or not isinstance(chosen, dict):
-        # None and {} send nothing. A value of another shape is
+    if not chosen or not isinstance(chosen, (dict, list, str)):
+        # None, {} and [] send nothing. A value of another shape is
         # ScenarioConfig's to refuse, a few lines below the caller.
         return ""
     if _a_filter_scenario_config_refuses(effective):
@@ -788,6 +790,8 @@ class ControlApi:
                 or _a_pause_no_named_port_can_serve(provider, scenario_updates)
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_headers")
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_trailers")
+                or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_status_details")
+                or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_encoding")
                 or _an_invalid_json_no_endpoint_can_apply(provider, scenario_updates)
                 or _an_invalid_proto_no_endpoint_can_apply(provider, scenario_updates)
                 or _a_graphql_field_no_endpoint_can_apply(provider, scenario_updates)

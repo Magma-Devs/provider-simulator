@@ -454,6 +454,9 @@ class _HttpListenerHandler(_ChosenReplyHeaders):
         )
         if not emit_body:
             raw = b""
+        coded = wire.encode(raw, result.reply_encoding)
+        gzipped = coded is not raw
+        raw = coded
         self.send_response(status)
         # A str body (the JSON-RPC rate_limit fault's prose text) is written
         # to the wire as-is by wire.serialize, not JSON-encoded — the
@@ -469,6 +472,8 @@ class _HttpListenerHandler(_ChosenReplyHeaders):
             # original body's type no longer describes what is on the wire.
             content_type = "application/json"
         self.send_header("Content-Type", content_type)
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -1341,7 +1346,8 @@ def _run_grpc_in_thread(grpc_listener, port: int, host: str, gate: PortGate) -> 
             await context.abort(
                 grpc.StatusCode[status.code],
                 status.text,
-                trailing_metadata=grpc_wire.metadata_of(result.reply_trailers),
+                trailing_metadata=grpc_wire.metadata_of(result.reply_trailers)
+                + grpc_wire.status_details_metadata(status, result.reply_status_details),
             )
             return None  # unreachable — abort raises
 

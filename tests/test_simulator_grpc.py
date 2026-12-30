@@ -1988,3 +1988,39 @@ class TestGrpcRowRecordsWhatTheProviderReceived:
         # Some milliseconds above the 0.3 s of the caller are possible: see the
         # test of the 5 s deadline.
         assert 0 <= rows[0]["deadline_remaining_ms"] <= 400
+
+
+class TestGrpcStatusDetails:
+    """``reply_status_details`` gives the status of a gRPC fault its details: the
+    trailer ``grpc-status-details-bin`` holds one ``google.rpc.Status`` with the
+    code, the text and each chosen entry, byte for byte. A real node sends its
+    error details this way, and a smart-router masks credentials in them."""
+
+    # One detail of a type the simulator knows nothing about: the bytes are kept as they are.
+    _DETAILS = [
+        {"type_url": "type.googleapis.com/google.rpc.ErrorInfo", "value_base64": "CgZyZWFzb24="},
+        {"type_url": "type.example.com/a.type.nobody.knows", "value_base64": "AAECAwQ="},
+    ]
+
+    def test_a_fault_carries_the_chosen_details_in_its_status(self, sim):
+        import base64
+
+        from google.rpc import status_pb2
+
+        status, body = _set_grpc(sim, "1", mode="rate_limit", reply_status_details=self._DETAILS)
+        assert status == 200, body
+        code, _, trailer = _metadata_of_one_call(_GRPC_ADDRS["1"])
+        assert code == grpc.StatusCode.RESOURCE_EXHAUSTED
+        sent = status_pb2.Status.FromString(trailer["grpc-status-details-bin"])
+        assert sent.code == grpc.StatusCode.RESOURCE_EXHAUSTED.value[0]
+        assert sent.message == _status_of(_call_get_latest_block, _GRPC_ADDRS["1"])[1]
+        assert [(d.type_url, d.value) for d in sent.details] == [
+            (entry["type_url"], base64.b64decode(entry["value_base64"])) for entry in self._DETAILS
+        ]
+
+    def test_a_reply_that_is_a_message_carries_no_details(self, sim):
+        status, body = _set_grpc(sim, "1", reply_status_details=self._DETAILS)
+        assert status == 200, body
+        code, _, trailer = _metadata_of_one_call(_GRPC_ADDRS["1"])
+        assert code == grpc.StatusCode.OK
+        assert "grpc-status-details-bin" not in trailer, trailer

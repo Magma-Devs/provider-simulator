@@ -372,6 +372,37 @@ def metadata_of(chosen: dict) -> tuple:
     return tuple((name.lower(), value) for name, value in chosen.items())
 
 
+def status_details_metadata(status: GrpcStatus, details: tuple) -> tuple:
+    """The trailer ``grpc-status-details-bin`` of a status with chosen details, or no trailer.
+
+    The value is one ``google.rpc.Status`` with the code and the text of the
+    status and each chosen entry as a ``google.protobuf.Any``, its bytes as they
+    were written. That is the form a gRPC library reads the details of an error
+    from. With no details the status goes out as before, with no such trailer.
+    """
+    if not details:
+        return ()
+    import base64
+
+    import grpc
+    from google.protobuf import any_pb2
+    from google.rpc import status_pb2
+
+    return (
+        (
+            "grpc-status-details-bin",
+            status_pb2.Status(
+                code=grpc.StatusCode[status.code].value[0],
+                message=status.text,
+                details=[
+                    any_pb2.Any(type_url=entry["type_url"], value=base64.b64decode(entry.get("value_base64", "")))
+                    for entry in details
+                ],
+            ).SerializeToString(),
+        ),
+    )
+
+
 # ── The servicers ─────────────────────────────────────────────────────────────
 
 

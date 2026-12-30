@@ -384,3 +384,52 @@ def test_a_frozen_head_that_is_not_a_block_number_is_rejected(bad):
         s.update({"mode": "down", "frozen_head": bad})
     assert s.snapshot()["mode"] == "success", "the whole update aborts"
     assert s.snapshot()["frozen_head"] is None
+
+
+# ── reply_status_details: the details of a gRPC status ───────────────────────
+
+
+@pytest.mark.parametrize(
+    "block, words",
+    [
+        pytest.param({"reply_status_details": [{"type_url": "t", "value_base64": "!!"}]}, "base64", id="bad-base64"),
+        pytest.param(
+            {"reply_status_details": [{"type_url": "t", "value_base64": "AA==", "value": 1}]},
+            "unknown key",
+            id="an-unknown-key",
+        ),
+        pytest.param(
+            {"reply_status_details": [{"type_url": "t", "value_base64": "AA=="}], "transports": ["http"]},
+            "only the gRPC adapter",
+            id="a-transports-filter-with-no-grpc",
+        ),
+    ],
+)
+def test_reply_status_details_that_could_not_be_sent_are_rejected(block, words):
+    s = ScenarioConfig()
+    with pytest.raises(ValueError, match=words):
+        s.update(block)
+    assert s.snapshot()["reply_status_details"] is None
+
+
+# ── reply_encoding: the content coding of an HTTP reply body ─────────────────
+
+
+@pytest.mark.parametrize(
+    "block, words",
+    [
+        pytest.param({"reply_encoding": "br"}, "must be 'gzip' or null", id="another-coding"),
+        pytest.param({"reply_encoding": "gzip", "pause_at": "mid_body", "pause_ms": 5}, "pause_at", id="with-a-pause"),
+        pytest.param({"reply_encoding": "gzip", "mode": "drop_connection"}, "drop_connection", id="with-a-drop"),
+        pytest.param(
+            {"reply_encoding": "gzip", "reply_headers": {"content-encoding": "gzip"}},
+            "Content-Encoding",
+            id="with-a-chosen-content-encoding",
+        ),
+    ],
+)
+def test_reply_encoding_that_could_not_apply_is_rejected(block, words):
+    s = ScenarioConfig()
+    with pytest.raises(ValueError, match=words):
+        s.update(block)
+    assert s.snapshot()["reply_encoding"] is None

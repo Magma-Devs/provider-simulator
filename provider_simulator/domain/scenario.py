@@ -36,6 +36,12 @@ the header metadata of its reply. ``reply_trailers`` adds chosen trailing
 metadata to each reply of a targeted gRPC endpoint, and only the gRPC adapter
 writes it, so a block that reaches no gRPC endpoint is refused.
 
+Two more fields change how a reply is carried and not what it says.
+``reply_status_details`` gives the status of a gRPC fault its details, as a real
+node sends them in ``grpc-status-details-bin``; only the gRPC adapter writes
+them. ``reply_encoding`` sends the body of an HTTP reply in gzip, as a real node
+can for a reply that nobody asked it to compress; only the HTTP adapter does it.
+
 Two fields choose the head that a provider reports. ``blocks_behind`` keeps a
 distance from the chain head, so the provider moves when the head moves, and it
 reaches every endpoint of the provider. ``frozen_head`` names one block, so the
@@ -44,6 +50,8 @@ that the ``transports`` and ``ports`` filters target. Only one of the two can
 apply, and the control API refuses both together.
 """
 
+import base64
+import binascii
 import re
 import string
 from dataclasses import dataclass, field
@@ -138,6 +146,19 @@ class ScenarioConfig(IntrospectiveConfig):
     # status only sends no header metadata: its trailing metadata is all it
     # carries. None or {} means none.
     reply_trailers: dict[str, str] | None = None
+    # The details of the status of a gRPC fault on a targeted endpoint: a list of
+    # {"type_url": text, "value_base64": text}, each one ``google.protobuf.Any``
+    # whose bytes go out as they are written. The gRPC adapter sends them in the
+    # trailer ``grpc-status-details-bin``, inside one ``google.rpc.Status`` with
+    # the code and the text of the status. A reply that is a message sends none.
+    # None or [] means none.
+    reply_status_details: list[dict] | None = None
+    # The content coding of the body of an HTTP reply on a targeted ``http``
+    # endpoint: None, or "gzip". The body is compressed as the last step, after
+    # ``corruption_mode``, and the reply carries ``Content-Encoding: gzip`` and
+    # the length of the compressed bytes. A WebSocket frame and a gRPC reply do
+    # not change.
+    reply_encoding: str | None = None
 
     # The headers that frame a reply or the WebSocket handshake, and the
     # Content-Type that names the provider. A chosen value would break the reply,
@@ -186,7 +207,85 @@ class ScenarioConfig(IntrospectiveConfig):
         self._validate_unreadable_reply(cfg)
         self._validate_chosen(cfg, "reply_headers")
         self._validate_chosen(cfg, "reply_trailers")
+        self._validate_status_details(cfg)
+        self._validate_reply_encoding(cfg)
         self._validate_frozen_head(cfg)
+
+    def _validate_status_details(self, cfg: dict) -> None:
+        """Refuse status details that could not be sent as they are written.
+
+        Each entry is one ``google.protobuf.Any``: a type name and bytes in
+        base64. The bytes are not read, so a test can send a type that nothing
+        knows. Only the gRPC adapter ('http2') writes them, so a ``transports``
+        filter without 'http2' is refused here; the control API judges a
+        ``ports`` filter, because it knows the endpoints.
+        """
+        details = cfg.get("reply_status_details")
+        if details is None:
+            return
+        if not isinstance(details, list):
+            raise ValueError(f"reply_status_details must be a list of entries, or null, got {details!r}")
+        for entry in details:
+            if not isinstance(entry, dict):
+                raise ValueError(f"reply_status_details: an entry must be an object, got {entry!r}")
+            unknown = sorted(set(entry) - {"type_url", "value_base64"})
+            if unknown:
+                raise ValueError(
+                    f"reply_status_details: unknown key(s) {unknown} in an entry; an entry is "
+                    "{'type_url': text, 'value_base64': text}"
+                )
+            type_url = entry.get("type_url")
+            if not isinstance(type_url, str) or not type_url:
+                raise ValueError(f"reply_status_details: type_url must be text that is not empty, got {type_url!r}")
+            value = entry.get("value_base64", "")
+            try:
+                if not isinstance(value, str):
+                    raise binascii.Error
+                base64.b64decode(value, validate=True)
+            except binascii.Error:
+                raise ValueError(f"reply_status_details: value_base64 must be base64 text, got {value!r}") from None
+        transports = cfg.get("transports")
+        if details and transports is not None and "http2" not in transports:
+            raise ValueError(
+                f"reply_status_details cannot apply with transports={transports!r}: only the gRPC adapter "
+                "('http2') writes the details of a status, so they would reach no reply"
+            )
+
+    def _validate_reply_encoding(self, cfg: dict) -> None:
+        """Refuse a ``reply_encoding`` that is not gzip, or that could not apply.
+
+        Like a pause, only combinations that arrive in the SAME update are
+        checked. The body is compressed whole, so a reply that is cut
+        (``drop_connection``) or held part way (``pause_at``) has no defined
+        compressed form, and both are refused. A chosen ``Content-Encoding``
+        header would name the coding a second time.
+        """
+        encoding = cfg.get("reply_encoding")
+        if encoding is None:
+            return
+        if encoding != "gzip":
+            raise ValueError(f"reply_encoding must be 'gzip' or null, got {encoding!r}")
+        if cfg.get("pause_at"):
+            raise ValueError(
+                f"reply_encoding='gzip' cannot apply with pause_at={cfg['pause_at']!r}: a held reply "
+                "is written in two parts, and the compressed body is written whole"
+            )
+        if cfg.get("mode") == "drop_connection":
+            raise ValueError(
+                "reply_encoding='gzip' cannot apply with mode='drop_connection': a reply that is cut "
+                "has no whole body to compress"
+            )
+        transports = cfg.get("transports")
+        if transports is not None and "http" not in transports:
+            raise ValueError(
+                f"reply_encoding='gzip' cannot apply with transports={transports!r}: only the HTTP adapter "
+                "('http') compresses a body. A WebSocket frame and a gRPC reply do not change"
+            )
+        if any(str(name).lower() == "content-encoding" for name in (cfg.get("reply_headers") or {})):
+            raise ValueError(
+                "reply_encoding='gzip' cannot apply with a chosen Content-Encoding in reply_headers: "
+                "the simulator writes that header for the coding it applied"
+            )
 
     def _validate_frozen_head(self, cfg: dict) -> None:
         """Refuse a frozen head that is not a block number.

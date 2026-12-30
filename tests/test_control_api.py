@@ -2160,3 +2160,29 @@ def test_history_read_decodes_the_headers_of_the_rows_it_keeps_and_of_no_other_r
     assert status == 200
     assert [row["headers"] for row in body["history"]] == [{"X-N": "4"}]
     assert decoded == [4], f"the read kept 1 row, and it decoded the headers of the rows {decoded}"
+
+
+# ── reply_status_details and reply_encoding on a block that reaches no writer ─
+
+_ONE_DETAIL = [{"type_url": "type.googleapis.com/google.rpc.ErrorInfo", "value_base64": "CgZyZWFzb24="}]
+
+
+@pytest.mark.parametrize(
+    "key, block, field_name",
+    [
+        pytest.param("eth-sim:1", {"reply_status_details": _ONE_DETAIL}, "reply_status_details", id="details-no-grpc"),
+        pytest.param("lava-sim-grpc:1", {"reply_encoding": "gzip"}, "reply_encoding", id="gzip-no-http-endpoint"),
+        pytest.param("eth-sim:1", {"reply_encoding": "gzip", "ports": "ws"}, "reply_encoding", id="gzip-on-a-ws-port"),
+    ],
+)
+def test_a_reply_setting_on_a_block_that_reaches_no_endpoint_that_writes_it_is_400(key, block, field_name):
+    """A value that is stored and reaches no reply reads as a router that
+    dropped it. So the control API refuses it, as it does for reply_trailers."""
+    api = _api()
+    if block.get("ports") == "ws":
+        block = {**block, "ports": [_port_of(api, key, "ws")]}
+    st, resp = api.apply_scenario({"providers": {key: block}})
+    assert st == 400, f"{field_name} that no endpoint can write must be refused, got {st}: {resp}"
+    assert key in resp["error"] and f"{field_name} cannot apply" in resp["error"], resp
+    _, scen = api.get_scenario()
+    assert scen["providers"][key][field_name] is None

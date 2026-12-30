@@ -22,6 +22,7 @@ non-dict body; ``empty_response`` / ``truncated`` / ``invalid_json`` still
 apply — corruption composes with whatever body was actually written.
 """
 
+import gzip
 import json
 
 
@@ -70,6 +71,18 @@ def serialize(
     elif corruption_mode == "invalid_json":
         raw = b"}{ {{ not valid json"
     return status, raw, True
+
+
+def encode(raw: bytes, encoding: str | None) -> bytes:
+    """The body bytes in the content coding of the scenario: gzip, or as they are.
+
+    It is the last step on a finished body, after ``serialize`` applied the
+    corruption. An empty body stays empty: there is nothing to compress, and the
+    reply then names no coding.
+    """
+    if encoding == "gzip" and raw:
+        return gzip.compress(raw)
+    return raw
 
 
 def _swap_type(current: object) -> object:
