@@ -214,24 +214,8 @@ class ScenarioConfig(IntrospectiveConfig):
         self._validate_chosen(cfg, "reply_headers")
         self._validate_chosen(cfg, "reply_trailers")
         self._validate_status_details(cfg)
-        self._validate_error_message(cfg)
         self._validate_reply_encoding(cfg)
         self._validate_frozen_head(cfg)
-
-    def _validate_error_message(self, cfg: dict) -> None:
-        """Refuse an ``error_message`` that UTF-8 cannot hold.
-
-        The text goes out as the text of a gRPC status and inside its details.
-        A text with a lone surrogate cannot be written, so the call would end
-        with another status than the one the scenario names.
-        """
-        message = cfg.get("error_message")
-        if not isinstance(message, str):
-            return
-        try:
-            message.encode("utf-8")
-        except UnicodeEncodeError:
-            raise ValueError(f"error_message must be text that UTF-8 can hold, got {message!r}") from None
 
     def _validate_status_details(self, cfg: dict) -> None:
         """Refuse status details that could not be sent as they are written.

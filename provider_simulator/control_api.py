@@ -320,6 +320,8 @@ _STATUS_METADATA_MAX_BYTES = 4096
 # The bytes that one detail adds to the trailer beside its type name and its
 # value: the tags and the lengths of one ``google.protobuf.Any`` in a list.
 _BYTES_AROUND_ONE_DETAIL = 12
+# The bytes that a gRPC library counts for one metadata entry beside its name and its value.
+_BYTES_AROUND_ONE_TRAILER = 32
 
 
 def _status_details_too_large_to_arrive(provider: object, scenario_updates: dict) -> str:
@@ -336,7 +338,7 @@ def _status_details_too_large_to_arrive(provider: object, scenario_updates: dict
     details = effective.get("reply_status_details")
     if not details or not isinstance(details, list):
         return ""
-    size = 0
+    size = _BYTES_AROUND_ONE_TRAILER  # the trailer grpc-status-details-bin itself
     for entry in details:
         if not isinstance(entry, dict):
             return ""  # ScenarioConfig refuses the shape, a few lines below the caller
@@ -345,21 +347,60 @@ def _status_details_too_large_to_arrive(provider: object, scenario_updates: dict
             return ""
         # Three base64 characters of four are one byte each; padding makes the count a little high.
         size += len(type_url.encode("utf-8", "replace")) + len(value) * 3 // 4 + _BYTES_AROUND_ONE_DETAIL
-    message = effective.get("error_message")
-    if isinstance(message, str):
-        # The text goes out as grpc-message and a second time inside the details.
-        size += 2 * len(message.encode("utf-8", "replace"))
+    # The status text goes out two times: inside the details, and as grpc-message, where the
+    # gRPC library writes each byte outside plain ASCII as three. So each byte counts four
+    # times. The longest text that a call can get is counted: the one of the provider, or the
+    # one of a per-method entry.
+    size += 4 * max((len(text.encode("utf-8", "replace")) for text in _error_texts(effective)), default=0)
     trailers = effective.get("reply_trailers")
     if isinstance(trailers, dict):
-        size += sum(len(str(name)) + len(str(value)) for name, value in trailers.items())
+        size += sum(len(str(name)) + len(str(value)) + _BYTES_AROUND_ONE_TRAILER for name, value in trailers.items())
     if size <= _STATUS_METADATA_MAX_BYTES:
         return ""
     return (
         f"reply_status_details cannot apply: the details, the reply_trailers and the status text "
-        f"are about {size} bytes of trailing metadata together, and the limit is "
-        f"{_STATUS_METADATA_MAX_BYTES}. A gRPC library refuses calls whose metadata is too large, "
-        "so the details would not reach every caller"
+        f"count as about {size} bytes of trailing metadata together, and the limit is "
+        f"{_STATUS_METADATA_MAX_BYTES}. The error_message counts four times, whatever the mode, "
+        "and each trailer counts 32 bytes beside its name and value. A gRPC library refuses calls "
+        "whose metadata is too large, so the details would not reach every caller"
     )
+
+
+def _error_texts(effective: dict) -> list:
+    """Each ``error_message`` of a block that is text: the one of the provider and the one of each per-method entry."""
+    texts = [effective.get("error_message")]
+    responses = effective.get("responses")
+    if isinstance(responses, dict):
+        texts.extend(entry.get("error_message") for entry in responses.values() if isinstance(entry, dict))
+    return [text for text in texts if isinstance(text, str)]
+
+
+def _an_error_text_a_grpc_status_cannot_carry(provider: object, scenario_updates: dict) -> str:
+    """Refuse an ``error_message`` that UTF-8 cannot hold, for a block that reaches a gRPC endpoint.
+
+    On gRPC the text goes out as the text of the status and inside its details.
+    A text with a lone surrogate cannot be written there, so the call would end
+    with another status than the one the history row names. On an ``http``
+    endpoint the same text is written as a JSON escape and arrives, so a block
+    that reaches no gRPC endpoint is not refused. The text of the provider and
+    the text of each per-method entry are read, stored and sent together.
+    """
+    stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
+    effective = {**stored, **scenario_updates}
+    if _a_filter_scenario_config_refuses(effective):
+        return ""
+    endpoints = list(provider.endpoints)  # type: ignore[attr-defined]
+    if not any(ep.transport == "http2" and fault_policy.targets(effective, ep) for ep in endpoints):
+        return ""
+    for text in _error_texts(effective):
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return (
+                f"error_message must be text that UTF-8 can hold for a gRPC endpoint, got {text!r}: "
+                "a gRPC status cannot carry it, so the call would end with another status"
+            )
+    return ""
 
 
 def _an_invalid_json_no_endpoint_can_apply(provider: object, scenario_updates: dict) -> str:
@@ -916,6 +957,7 @@ class ControlApi:
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_encoding")
                 or _a_reply_encoding_that_cannot_apply(provider, scenario_updates)
                 or _status_details_too_large_to_arrive(provider, scenario_updates)
+                or _an_error_text_a_grpc_status_cannot_carry(provider, scenario_updates)
                 or _an_invalid_json_no_endpoint_can_apply(provider, scenario_updates)
                 or _an_invalid_proto_no_endpoint_can_apply(provider, scenario_updates)
                 or _a_graphql_field_no_endpoint_can_apply(provider, scenario_updates)

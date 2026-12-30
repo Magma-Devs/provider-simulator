@@ -2240,6 +2240,11 @@ def test_a_slow_down_of_a_port_that_is_not_grpc_is_400():
             None,
             id="a-restore-that-clears-gzip-beside-down-is-accepted",
         ),
+        pytest.param(
+            [{"reply_encoding": "gzip"}, {"mode": "down", "fail_first_n": 2, "then_mode": "success"}],
+            None,
+            id="a-window-with-no-body-then-a-mode-with-one-is-accepted",
+        ),
     ],
 )
 def test_gzip_beside_a_stored_setting_that_defeats_it_is_400(calls, words):
@@ -2273,5 +2278,23 @@ def test_status_details_too_large_to_arrive_are_400_also_with_what_another_call_
     assert st == 400 and "reply_status_details cannot apply" in resp["error"], (st, resp)
     st, resp = api.apply_scenario({"providers": {key: {"reply_status_details": [{"type_url": "t"}] * 400}}})
     assert st == 400 and "reply_status_details cannot apply" in resp["error"], (st, resp)
+    # A text outside plain ASCII costs three bytes for one in the status text, and one more in the details.
+    st, resp = api.apply_scenario({"providers": {key: {"error_message": "\u4e2d" * 150}}})
+    assert st == 400 and "reply_status_details cannot apply" in resp["error"], (st, resp)
+    st, resp = api.apply_scenario({"providers": {key: {"responses": {"GetLatestBlock": {"error_message": "p" * 400}}}}})
+    assert st == 400 and "reply_status_details cannot apply" in resp["error"], (st, resp)
     _, scen = api.get_scenario()
     assert scen["providers"][key]["reply_status_details"] == fits
+
+
+def test_an_error_text_that_utf8_cannot_hold_is_400_only_where_a_grpc_status_would_carry_it():
+    """A gRPC status cannot carry a lone surrogate, so the call would end with
+    another status. An ``http`` endpoint writes the same text as a JSON escape,
+    so a provider with no gRPC endpoint takes it, as it did before."""
+    api = _api()
+    text = "bad\ud800text"
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": {"mode": "error", "error_message": text}}})
+    assert st == 200, resp
+    for block in ({"error_message": text}, {"responses": {"GetLatestBlock": {"error_message": text}}}):
+        st, resp = api.apply_scenario({"providers": {"lava-sim-grpc:1": {"mode": "error", **block}}})
+        assert st == 400 and "error_message must be text that UTF-8 can hold" in resp["error"], (st, resp)
