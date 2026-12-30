@@ -198,17 +198,34 @@ class ServeResult:
     suppress_body: bool = False
     reply_headers: dict = field(default_factory=dict)
     reply_trailers: dict = field(default_factory=dict)
+    # The details of a gRPC status, which only the gRPC adapter writes, and the
+    # content coding of the body, which only the HTTP adapter applies.
+    reply_status_details: tuple = ()
+    reply_encoding: str | None = None
 
 
-def with_reply_headers(result: ServeResult, chosen: dict, trailers: dict | None = None) -> ServeResult:
-    """Return ``result`` with the chosen headers and trailers of the scenario. Empty ones return it as it is.
+def with_reply_headers(
+    result: ServeResult,
+    chosen: dict,
+    trailers: dict | None = None,
+    details: list | None = None,
+    encoding: str | None = None,
+) -> ServeResult:
+    """Return ``result`` with the chosen headers, trailers, status details and
+    content coding of the scenario. With none of them it returns ``result`` as it is.
 
     They go on a copy: a listener can raise one shared ServeResult for each
     request, and a header set for one request must not reach the next.
     """
-    if not chosen and not trailers:
+    if not chosen and not trailers and not details and not encoding:
         return result
-    return replace(result, reply_headers=dict(chosen), reply_trailers=dict(trailers or {}))
+    return replace(
+        result,
+        reply_headers=dict(chosen),
+        reply_trailers=dict(trailers or {}),
+        reply_status_details=tuple(details or ()),
+        reply_encoding=encoding,
+    )
 
 
 class Listener(ABC):
@@ -263,13 +280,15 @@ class Listener(ABC):
         # with_reply_headers.
         chosen = (scenario.get("reply_headers") or {}) if targeted else {}
         trailers = (scenario.get("reply_trailers") or {}) if targeted else {}
+        details = (scenario.get("reply_status_details") or []) if targeted else []
+        encoding = scenario.get("reply_encoding") if targeted else None
 
         # Provider-wide down is pre-parse: no body is read, so the row records
         # method="*" and no request id, on every interface. The provider does
         # not wait for the latency, so the row records 0.
         if targeted and mode == "down":
             self.provider.log.finalize(entry, method="*", status="down", latency_ms=0)
-            return with_reply_headers(self.build_down(), chosen, trailers)
+            return with_reply_headers(self.build_down(), chosen, trailers, details, encoding)
 
         try:
             parsed = self.parse_request(request)
@@ -281,10 +300,10 @@ class Listener(ABC):
                 latency_ms=0,
                 request_id=direct.request_id,
             )
-            return with_reply_headers(direct.result, chosen, trailers)
+            return with_reply_headers(direct.result, chosen, trailers, details, encoding)
         except ParseError as exc:
             self.provider.log.finalize(entry, method="*", status="parse_error", latency_ms=0)
-            return with_reply_headers(self.build_parse_error(exc), chosen, trailers)
+            return with_reply_headers(self.build_parse_error(exc), chosen, trailers, details, encoding)
 
         # Per-method override merge (targeted endpoints only — the transports
         # filter scopes the whole block, overrides included).
@@ -326,7 +345,7 @@ class Listener(ABC):
                 )
                 result = self.build_down()
                 result.latency_ms = latency
-                return with_reply_headers(result, chosen, trailers)
+                return with_reply_headers(result, chosen, trailers, details, encoding)
             if verdict.kind != "none":
                 result = self.build_fault(verdict, parsed)
                 status_label = _STATUS_LABEL[verdict.kind]
@@ -362,7 +381,7 @@ class Listener(ABC):
             latency_ms=latency if waited else 0,
             request_id=request_id,
         )
-        return with_reply_headers(result, chosen, trailers)
+        return with_reply_headers(result, chosen, trailers, details, encoding)
 
     @abstractmethod
     def parse_request(self, request: RawRequest) -> dict: ...

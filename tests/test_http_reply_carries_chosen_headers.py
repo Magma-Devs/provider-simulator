@@ -135,3 +135,29 @@ def test_a_reset_removes_the_chosen_headers(sim):
     _send("POST", f"{sim['control']}/reset/all", {})
     status, _, headers = _ask(provider, "jsonrpc", port)
     assert status == 200 and headers.get_all("Retry-After") is None, headers.items()
+
+
+# ── reply_encoding: the body of a reply in gzip ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [pytest.param({}, id="a-success"), pytest.param({"mode": "error", "http_status": 500}, id="a-failed-reply")],
+)
+def test_a_reply_in_gzip_inflates_to_the_plain_body(sim, fault):
+    """``reply_encoding="gzip"`` sends the same body compressed, with
+    ``Content-Encoding: gzip`` and the length of the compressed bytes. A real
+    node can gzip a reply that nobody asked it to compress."""
+    import gzip
+
+    provider, port = _eth_provider(sim)
+    _set_scenario(sim, _ETH_KEY, **fault)
+    plain_status, plain, plain_headers = _ask(provider, "jsonrpc", port)
+    assert plain_headers.get_all("Content-Encoding") is None
+
+    _set_scenario(sim, _ETH_KEY, reply_encoding="gzip", **fault)
+    status, raw, headers = _ask(provider, "jsonrpc", port)
+    assert status == plain_status
+    assert headers.get_all("Content-Encoding") == ["gzip"]
+    assert headers["Content-Length"] == str(len(raw))
+    assert raw != plain and gzip.decompress(raw) == plain

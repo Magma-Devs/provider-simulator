@@ -212,6 +212,8 @@ def _a_filter_scenario_config_refuses(effective: dict) -> bool:
 _WRITERS_OF_CHOSEN = {
     "reply_headers": (TRANSPORTS, "every endpoint writes them"),
     "reply_trailers": (("http2",), "only a gRPC endpoint ('http2') writes them"),
+    "reply_status_details": (("http2",), "only a gRPC endpoint ('http2') writes them"),
+    "reply_encoding": (("http",), "only an HTTP endpoint ('http') compresses a body"),
 }
 
 
@@ -234,8 +236,8 @@ def _chosen_metadata_no_endpoint_can_send(provider: object, scenario_updates: di
     stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
     effective = {**stored, **scenario_updates}
     chosen = effective.get(field_name)
-    if not chosen or not isinstance(chosen, dict):
-        # None and {} send nothing. A value of another shape is
+    if not chosen or not isinstance(chosen, (dict, list, str)):
+        # None, {} and [] send nothing. A value of another shape is
         # ScenarioConfig's to refuse, a few lines below the caller.
         return ""
     if _a_filter_scenario_config_refuses(effective):
@@ -249,6 +251,153 @@ def _chosen_metadata_no_endpoint_can_send(provider: object, scenario_updates: di
         f"ports={effective.get('ports')!r} this block targets none (the provider serves "
         f"{_endpoints_text(endpoints)}). They would be stored and would reach no reply"
     )
+
+
+# The modes under which no reply with a body goes out, so nothing could be
+# compressed: ``down`` sends a bodiless 503, ``hang`` and ``port_closed`` send
+# nothing, and ``drop_connection`` cuts the reply.
+_MODES_WITH_NO_BODY_TO_COMPRESS = ("down", "hang", "drop_connection", "port_closed")
+
+
+def _a_reply_encoding_that_cannot_apply(provider: object, scenario_updates: dict) -> str:
+    """Refuse ``reply_encoding="gzip"`` beside a setting that would defeat it.
+
+    Everything is read EFFECTIVELY, merged over what is already stored, for the
+    reason ``_a_pause_no_named_port_can_serve`` gives: a POST merges by field,
+    so gzip set in one call and the other setting in the next would slip past a
+    rule that read one request. Three settings defeat it:
+
+    - a mode that sends no body, when the mode after a ``fail_first_n`` window
+      sends none either. The value would be stored, echoed, and reach no reply;
+    - ``pause_at``. A held reply is one decision of this simulator, and the
+      compressed bytes of a body held part way are not a case a test asked for;
+    - a chosen ``Content-Encoding`` in ``reply_headers``. A chosen header
+      replaces the simulator's own header of that name, so the gzip bytes would
+      go out under another label.
+    """
+    stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
+    effective = {**stored, **scenario_updates}
+    if effective.get("reply_encoding") != "gzip":
+        return ""
+    # The modes that the provider can be in: its mode, and the mode after a
+    # fail_first_n window. gzip is refused only when none of them sends a body.
+    # With one that does, the replies of that mode are compressed, and a reply
+    # with no body names no coding.
+    modes = [effective.get("mode")]
+    if effective.get("fail_first_n"):
+        modes.append(effective.get("then_mode"))
+    if all(mode in _MODES_WITH_NO_BODY_TO_COMPRESS for mode in modes):
+        return (
+            f"reply_encoding='gzip' cannot apply with mode={modes[0]!r}"
+            + (f" and then_mode={modes[1]!r}" if len(modes) > 1 else "")
+            + ": no reply with a body would go out, so nothing would be compressed. Set "
+            "reply_encoding back to null, or use a mode that answers"
+        )
+    if effective.get("pause_at"):
+        return (
+            f"reply_encoding='gzip' cannot apply with pause_at={effective['pause_at']!r}: a held reply "
+            "is written in two parts, and this simulator sends a compressed body whole"
+        )
+    headers = effective.get("reply_headers")
+    if isinstance(headers, dict) and any(str(name).lower() == "content-encoding" for name in headers):
+        return (
+            "reply_encoding='gzip' cannot apply with a chosen Content-Encoding in reply_headers: "
+            "the simulator writes that header for the coding it applied, and the chosen one would replace it"
+        )
+    return ""
+
+
+# The most bytes of trailing metadata that a status with details may carry: the
+# details, the chosen trailers and the status text together. A gRPC library
+# refuses a share of the calls whose metadata is above 8,192 bytes, and it
+# counts the whole metadata, not the details alone. Measured with the Python
+# gRPC client: 8,473 bytes failed 1 call of 20, and 10,260 bytes failed 9 of 30.
+# The limit is half of that size, so a router's own metadata has room too.
+_STATUS_METADATA_MAX_BYTES = 4096
+# The bytes that one detail adds to the trailer beside its type name and its
+# value: the tags and the lengths of one ``google.protobuf.Any`` in a list.
+_BYTES_AROUND_ONE_DETAIL = 12
+# The bytes that a gRPC library counts for one metadata entry beside its name and its value.
+_BYTES_AROUND_ONE_TRAILER = 32
+
+
+def _status_details_too_large_to_arrive(provider: object, scenario_updates: dict) -> str:
+    """Refuse status details that a caller's gRPC library would drop for their size.
+
+    Everything is read EFFECTIVELY, merged over what is already stored: the
+    details, the chosen trailers and the status text can each come in another
+    call, and they share one limit. Details that are too large reach no caller,
+    or reach it in some calls only, and the call then ends with another status
+    than the one the history row names.
+    """
+    stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
+    effective = {**stored, **scenario_updates}
+    details = effective.get("reply_status_details")
+    if not details or not isinstance(details, list):
+        return ""
+    size = _BYTES_AROUND_ONE_TRAILER  # the trailer grpc-status-details-bin itself
+    for entry in details:
+        if not isinstance(entry, dict):
+            return ""  # ScenarioConfig refuses the shape, a few lines below the caller
+        type_url, value = entry.get("type_url"), entry.get("value_base64", "")
+        if not isinstance(type_url, str) or not isinstance(value, str):
+            return ""
+        # Three base64 characters of four are one byte each; padding makes the count a little high.
+        size += len(type_url.encode("utf-8", "replace")) + len(value) * 3 // 4 + _BYTES_AROUND_ONE_DETAIL
+    # The status text goes out two times: inside the details, and as grpc-message, where the
+    # gRPC library writes each byte outside plain ASCII as three. So each byte counts four
+    # times. The longest text that a call can get is counted: the one of the provider, or the
+    # one of a per-method entry.
+    size += 4 * max((len(text.encode("utf-8", "replace")) for text in _error_texts(effective)), default=0)
+    trailers = effective.get("reply_trailers")
+    if isinstance(trailers, dict):
+        size += sum(len(str(name)) + len(str(value)) + _BYTES_AROUND_ONE_TRAILER for name, value in trailers.items())
+    if size <= _STATUS_METADATA_MAX_BYTES:
+        return ""
+    return (
+        f"reply_status_details cannot apply: the details, the reply_trailers and the status text "
+        f"count as about {size} bytes of trailing metadata together, and the limit is "
+        f"{_STATUS_METADATA_MAX_BYTES}. The error_message counts four times, whatever the mode, "
+        "and each trailer counts 32 bytes beside its name and value. A gRPC library refuses calls "
+        "whose metadata is too large, so the details would not reach every caller"
+    )
+
+
+def _error_texts(effective: dict) -> list:
+    """Each ``error_message`` of a block that is text: the one of the provider and the one of each per-method entry."""
+    texts = [effective.get("error_message")]
+    responses = effective.get("responses")
+    if isinstance(responses, dict):
+        texts.extend(entry.get("error_message") for entry in responses.values() if isinstance(entry, dict))
+    return [text for text in texts if isinstance(text, str)]
+
+
+def _an_error_text_a_grpc_status_cannot_carry(provider: object, scenario_updates: dict) -> str:
+    """Refuse an ``error_message`` that UTF-8 cannot hold, for a block that reaches a gRPC endpoint.
+
+    On gRPC the text goes out as the text of the status and inside its details.
+    A text with a lone surrogate cannot be written there, so the call would end
+    with another status than the one the history row names. On an ``http``
+    endpoint the same text is written as a JSON escape and arrives, so a block
+    that reaches no gRPC endpoint is not refused. The text of the provider and
+    the text of each per-method entry are read, stored and sent together.
+    """
+    stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
+    effective = {**stored, **scenario_updates}
+    if _a_filter_scenario_config_refuses(effective):
+        return ""
+    endpoints = list(provider.endpoints)  # type: ignore[attr-defined]
+    if not any(ep.transport == "http2" and fault_policy.targets(effective, ep) for ep in endpoints):
+        return ""
+    for text in _error_texts(effective):
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return (
+                f"error_message must be text that UTF-8 can hold for a gRPC endpoint, got {text!r}: "
+                "a gRPC status cannot carry it, so the call would end with another status"
+            )
+    return ""
 
 
 def _an_invalid_json_no_endpoint_can_apply(provider: object, scenario_updates: dict) -> str:
@@ -788,6 +937,11 @@ class ControlApi:
                 or _a_pause_no_named_port_can_serve(provider, scenario_updates)
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_headers")
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_trailers")
+                or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_status_details")
+                or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_encoding")
+                or _a_reply_encoding_that_cannot_apply(provider, scenario_updates)
+                or _status_details_too_large_to_arrive(provider, scenario_updates)
+                or _an_error_text_a_grpc_status_cannot_carry(provider, scenario_updates)
                 or _an_invalid_json_no_endpoint_can_apply(provider, scenario_updates)
                 or _an_invalid_proto_no_endpoint_can_apply(provider, scenario_updates)
                 or _a_graphql_field_no_endpoint_can_apply(provider, scenario_updates)

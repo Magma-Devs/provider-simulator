@@ -2160,3 +2160,127 @@ def test_history_read_decodes_the_headers_of_the_rows_it_keeps_and_of_no_other_r
     assert status == 200
     assert [row["headers"] for row in body["history"]] == [{"X-N": "4"}]
     assert decoded == [4], f"the read kept 1 row, and it decoded the headers of the rows {decoded}"
+
+
+# ── reply_status_details and reply_encoding on a block that reaches no writer ─
+
+_ONE_DETAIL = [{"type_url": "type.googleapis.com/google.rpc.ErrorInfo", "value_base64": "CgZyZWFzb24="}]
+
+
+@pytest.mark.parametrize(
+    "key, block, field_name",
+    [
+        pytest.param("eth-sim:1", {"reply_status_details": _ONE_DETAIL}, "reply_status_details", id="details-no-grpc"),
+        pytest.param("lava-sim-grpc:1", {"reply_encoding": "gzip"}, "reply_encoding", id="gzip-no-http-endpoint"),
+        pytest.param("eth-sim:1", {"reply_encoding": "gzip", "ports": "ws"}, "reply_encoding", id="gzip-on-a-ws-port"),
+    ],
+)
+def test_a_reply_setting_on_a_block_that_reaches_no_endpoint_that_writes_it_is_400(key, block, field_name):
+    """A value that is stored and reaches no reply reads as a router that
+    dropped it. So the control API refuses it, as it does for reply_trailers."""
+    api = _api()
+    if block.get("ports") == "ws":
+        block = {**block, "ports": [_port_of(api, key, "ws")]}
+    st, resp = api.apply_scenario({"providers": {key: block}})
+    assert st == 400, f"{field_name} that no endpoint can write must be refused, got {st}: {resp}"
+    assert key in resp["error"] and f"{field_name} cannot apply" in resp["error"], resp
+    _, scen = api.get_scenario()
+    assert scen["providers"][key][field_name] is None
+
+
+@pytest.mark.parametrize(
+    "calls, words",
+    [
+        pytest.param(
+            [{"reply_encoding": "gzip"}, {"reply_headers": {"Content-Encoding": "br"}}],
+            "chosen Content-Encoding",
+            id="a-chosen-coding-header-in-a-later-call",
+        ),
+        pytest.param(
+            [{"reply_headers": {"content-encoding": "br"}}, {"reply_encoding": "gzip"}],
+            "chosen Content-Encoding",
+            id="a-chosen-coding-header-in-an-earlier-call",
+        ),
+        pytest.param([{"reply_encoding": "gzip"}, {"mode": "down"}], "no reply with a body", id="a-mode-with-no-body"),
+        pytest.param([{"mode": "hang"}, {"reply_encoding": "gzip"}], "no reply with a body", id="a-hang-set-before"),
+        pytest.param(
+            [{"reply_encoding": "gzip"}, {"mode": "error", "fail_first_n": 1, "then_mode": "drop_connection"}],
+            None,
+            id="a-window-with-a-body-then-a-mode-with-none-is-accepted",
+        ),
+        pytest.param(
+            [{"reply_encoding": "gzip"}, {"mode": "drop_connection", "fail_first_n": 1, "then_mode": "down"}],
+            "no reply with a body",
+            id="a-window-and-a-then-mode-with-no-body",
+        ),
+        pytest.param(
+            [{"pause_at": "mid_body", "pause_ms": 5}, {"reply_encoding": "gzip"}], "pause_at", id="a-pause-set-before"
+        ),
+        pytest.param(
+            [{"reply_encoding": "gzip"}, {"pause_at": "after_headers", "pause_ms": 5}],
+            "pause_at",
+            id="a-pause-set-after",
+        ),
+        pytest.param(
+            [{"reply_encoding": "gzip"}, {"reply_encoding": None, "mode": "down"}],
+            None,
+            id="a-restore-that-clears-gzip-beside-down-is-accepted",
+        ),
+        pytest.param(
+            [{"reply_encoding": "gzip"}, {"mode": "down", "fail_first_n": 2, "then_mode": "success"}],
+            None,
+            id="a-window-with-no-body-then-a-mode-with-one-is-accepted",
+        ),
+    ],
+)
+def test_gzip_beside_a_stored_setting_that_defeats_it_is_400(calls, words):
+    """A POST merges by field, so the two settings can come in two calls. The
+    second call is refused, and what the first call stored stays."""
+    api = _api()
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": calls[0]}})
+    assert st == 200, resp
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": calls[1]}})
+    if words is None:
+        # The pair leaves a reply with a body, or takes gzip away: it must be accepted.
+        assert st == 200, f"the second call must be accepted, got {st}: {resp}"
+        return
+    assert st == 400, f"the second call must be refused, got {st}: {resp}"
+    assert words in resp["error"], resp
+    _, scen = api.get_scenario()
+    stored = scen["providers"]["eth-sim:1"]
+    for name, value in calls[0].items():
+        assert stored[name] == value, f"{name} of the first call must stay stored: {stored}"
+
+
+def test_status_details_too_large_to_arrive_are_400_also_with_what_another_call_stored():
+    """The details, the chosen trailers and the status text share one size limit,
+    and each can come in another call. Many small entries count too."""
+    api = _api()
+    key = "lava-sim-grpc:1"
+    fits = [{"type_url": "t", "value_base64": "QUFB" * 1000}]  # 3,000 bytes of value
+    st, resp = api.apply_scenario({"providers": {key: {"mode": "error", "reply_status_details": fits}}})
+    assert st == 200, resp
+    st, resp = api.apply_scenario({"providers": {key: {"reply_trailers": {"x-filler": "f" * 1200}}}})
+    assert st == 400 and "reply_status_details cannot apply" in resp["error"], (st, resp)
+    st, resp = api.apply_scenario({"providers": {key: {"reply_status_details": [{"type_url": "t"}] * 400}}})
+    assert st == 400 and "reply_status_details cannot apply" in resp["error"], (st, resp)
+    # A text outside plain ASCII costs three bytes for one in the status text, and one more in the details.
+    st, resp = api.apply_scenario({"providers": {key: {"error_message": "\u4e2d" * 150}}})
+    assert st == 400 and "reply_status_details cannot apply" in resp["error"], (st, resp)
+    st, resp = api.apply_scenario({"providers": {key: {"responses": {"GetLatestBlock": {"error_message": "p" * 400}}}}})
+    assert st == 400 and "reply_status_details cannot apply" in resp["error"], (st, resp)
+    _, scen = api.get_scenario()
+    assert scen["providers"][key]["reply_status_details"] == fits
+
+
+def test_an_error_text_that_utf8_cannot_hold_is_400_only_where_a_grpc_status_would_carry_it():
+    """A gRPC status cannot carry a lone surrogate, so the call would end with
+    another status. An ``http`` endpoint writes the same text as a JSON escape,
+    so a provider with no gRPC endpoint takes it, as it did before."""
+    api = _api()
+    text = "bad\ud800text"
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": {"mode": "error", "error_message": text}}})
+    assert st == 200, resp
+    for block in ({"error_message": text}, {"responses": {"GetLatestBlock": {"error_message": text}}}):
+        st, resp = api.apply_scenario({"providers": {"lava-sim-grpc:1": {"mode": "error", **block}}})
+        assert st == 400 and "error_message must be text that UTF-8 can hold" in resp["error"], (st, resp)

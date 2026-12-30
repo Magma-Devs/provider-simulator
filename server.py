@@ -454,6 +454,9 @@ class _HttpListenerHandler(_ChosenReplyHeaders):
         )
         if not emit_body:
             raw = b""
+        coded = wire.encode(raw, result.reply_encoding)
+        gzipped = coded is not raw
+        raw = coded
         self.send_response(status)
         # A str body (the JSON-RPC rate_limit fault's prose text) is written
         # to the wire as-is by wire.serialize, not JSON-encoded — the
@@ -469,6 +472,8 @@ class _HttpListenerHandler(_ChosenReplyHeaders):
             # original body's type no longer describes what is on the wire.
             content_type = "application/json"
         self.send_header("Content-Type", content_type)
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -1337,12 +1342,14 @@ def _run_grpc_in_thread(grpc_listener, port: int, host: str, gate: PortGate) -> 
             # The row gets the status name right before the gRPC library gets
             # the status. A caller that went away during the wait cancels this
             # coroutine, so its row keeps no status.
-            grpc_listener.status_sent(entry, status.code)
-            await context.abort(
-                grpc.StatusCode[status.code],
-                status.text,
-                trailing_metadata=grpc_wire.metadata_of(result.reply_trailers),
+            # The trailer is built first: a trailer that cannot be built ends the
+            # call with another status, and the row must not name a status that
+            # the caller never got.
+            trailing = grpc_wire.metadata_of(result.reply_trailers) + grpc_wire.status_details_metadata(
+                status, result.reply_status_details
             )
+            grpc_listener.status_sent(entry, status.code)
+            await context.abort(grpc.StatusCode[status.code], status.text, trailing_metadata=trailing)
             return None  # unreachable — abort raises
 
         # The history row of the call is finished, except for the status name.
