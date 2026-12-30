@@ -78,7 +78,8 @@ _SIGNED_64_BIT = range(-(2**63), 2**63)
 
 @dataclass
 class ScenarioConfig(IntrospectiveConfig):
-    mode: str = "success"  # success | error | rate_limit | down | drop_connection | hang | port_closed
+    # success | error | rate_limit | down | drop_connection | hang | port_closed | http2_slow_down
+    mode: str = "success"
     latency_ms: int = 0
     error_probability: float = 0.0
     # The code of an error reply. It is an integer for JSON-RPC, REST, Tendermint
@@ -159,6 +160,11 @@ class ScenarioConfig(IntrospectiveConfig):
     # the length of the compressed bytes. A WebSocket frame and a gRPC reply do
     # not change.
     reply_encoding: str | None = None
+    # How a gRPC port under ``mode="http2_slow_down"`` tells a caller to slow
+    # down, with the HTTP/2 error code ENHANCE_YOUR_CALM: "rst_stream" resets the
+    # stream of each call, and "goaway" sends a GOAWAY and closes the connection.
+    # Read only while that mode is on.
+    slow_down_style: str = "rst_stream"
 
     # The headers that frame a reply or the WebSocket handshake, and the
     # Content-Type that names the provider. A chosen value would break the reply,
@@ -195,7 +201,7 @@ class ScenarioConfig(IntrospectiveConfig):
     # off to the adapter's drop path. ``port_closed`` receives no request at all.
     # A pause set with any of them is accepted, stored, echoed back by
     # GET /scenario — and does nothing.
-    _MODES_THAT_NEVER_REACH_A_PAUSE = ("down", "hang", "drop_connection", "port_closed")
+    _MODES_THAT_NEVER_REACH_A_PAUSE = ("down", "hang", "drop_connection", "port_closed", "http2_slow_down")
 
     _RATE_LIMIT_STYLES = ("status", "body")
 

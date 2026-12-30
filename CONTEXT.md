@@ -268,7 +268,8 @@ _Avoid_: chain config, extras, options
 
 **Mode**:
 The one fault shape a provider is in. Exactly one applies at a time: `success`,
-`error`, `rate_limit`, `down`, `drop_connection`, `hang` or `port_closed`.
+`error`, `rate_limit`, `down`, `drop_connection`, `hang`, `port_closed` or
+`http2_slow_down`.
 _Avoid_: state, status, behaviour
 
 **Port closed**:

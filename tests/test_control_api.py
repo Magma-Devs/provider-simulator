@@ -2188,6 +2188,20 @@ def test_a_reply_setting_on_a_block_that_reaches_no_endpoint_that_writes_it_is_4
     assert scen["providers"][key][field_name] is None
 
 
+# ── mode http2_slow_down where it could not happen ───────────────────────────
+
+
+def test_a_slow_down_of_a_port_that_is_not_grpc_is_400():
+    """The mode puts another server on a gRPC port. A block that reaches a port
+    of another kind would be stored and would change nothing."""
+    api = _api()
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": {"mode": "http2_slow_down"}}})
+    assert st == 400, f"a slow-down that cannot happen must be refused, got {st}: {resp}"
+    assert "eth-sim:1" in resp["error"] and "only a gRPC endpoint" in resp["error"], resp
+    _, scen = api.get_scenario()
+    assert scen["providers"]["eth-sim:1"]["mode"] == "success"
+
+
 @pytest.mark.parametrize(
     "calls, words",
     [
@@ -2284,3 +2298,31 @@ def test_an_error_text_that_utf8_cannot_hold_is_400_only_where_a_grpc_status_wou
     for block in ({"error_message": text}, {"responses": {"GetLatestBlock": {"error_message": text}}}):
         st, resp = api.apply_scenario({"providers": {"lava-sim-grpc:1": {"mode": "error", **block}}})
         assert st == 400 and "error_message must be text that UTF-8 can hold" in resp["error"], (st, resp)
+
+
+@pytest.mark.parametrize(
+    "key, block, words",
+    [
+        pytest.param(
+            "lava-sim-grpc:1",
+            {"mode": "error", "fail_first_n": 1, "then_mode": "http2_slow_down"},
+            "then_mode 'http2_slow_down' is not accepted",
+            id="the-mode-as-a-then-mode",
+        ),
+        pytest.param(
+            "eth-sim:1",
+            {"slow_down_style": "goaway"},
+            "slow_down_style='goaway' cannot apply",
+            id="a-style-no-port-reads",
+        ),
+    ],
+)
+def test_a_slow_down_setting_that_nothing_would_read_is_400(key, block, words):
+    """Stored and read by nothing is the outcome this simulator refuses. The
+    default style is accepted everywhere, because a client that sends every
+    field on every call sends it to every provider."""
+    api = _api()
+    st, resp = api.apply_scenario({"providers": {key: block}})
+    assert st == 400 and words in resp["error"], (st, resp)
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": {"slow_down_style": "rst_stream"}}})
+    assert st == 200, resp

@@ -83,6 +83,7 @@ from provider_simulator.listeners import (
 from provider_simulator.listeners.rest import allowed_verbs
 from provider_simulator.listeners.ws import Subscription, WsConnection, WsSubscriptions, event_message
 from provider_simulator.port_gate import PortGate
+from provider_simulator.port_gate import slowed as slowed_state
 from provider_simulator.resp_control import RespControlApi
 from provider_simulator.resp_proxy import RespProxy
 
@@ -1400,16 +1401,31 @@ def _run_grpc_in_thread(grpc_listener, port: int, host: str, gate: PortGate) -> 
         wake = asyncio.Event()
         gate.attach(lambda: loop.call_soon_threadsafe(wake.set))
         server = None
+        # The server that mode="http2_slow_down" puts on the port in the place
+        # of the gRPC server: its close call and its style, or None.
+        slowed: tuple | None = None
         last_error = ""
         while True:
             # The ask counter is read BEFORE the scenario. See PortGate.begin_pass.
             seen = gate.begin_pass()
             try:
-                if gate.wants_closed():
+                closed, style = gate.wants_closed(), gate.wants_slow_down()
+                if closed:
+                    style = None
+                if slowed is not None and slowed[1] != style:
+                    await slowed[0]()
+                    slowed = None
+                    _log.info("grpc provider port stopped telling callers to slow down on %s", bind)
+                if closed or style:
                     if server is not None:
                         await server.stop(grace=None)
                         server = None
-                        _log.info("grpc provider port closed by scenario on %s", bind)
+                        _log.info("grpc provider port %s by scenario on %s", "closed" if closed else "slowed", bind)
+                    if style and slowed is None:
+                        _, close_slowed = await grpc_wire.start_slow_down_server(
+                            None if host == "0.0.0.0" else host, port, style
+                        )
+                        slowed = (close_slowed, style)
                 elif server is None:
                     candidate = _new_server()
                     await candidate.start()
@@ -1424,7 +1440,7 @@ def _run_grpc_in_thread(grpc_listener, port: int, host: str, gate: PortGate) -> 
                 if str(exc) != last_error:
                     last_error = str(exc)
                     _log.warning("grpc provider on %s could not change its port state: %s", bind, exc)
-            gate.end_pass(seen, is_open=server is not None)
+            gate.end_pass(seen, is_open=slowed_state(slowed[1]) if slowed is not None else server is not None)
             try:
                 await asyncio.wait_for(wake.wait(), timeout=_GRPC_PORT_POLL_S)
             except asyncio.TimeoutError:

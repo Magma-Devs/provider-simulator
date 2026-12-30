@@ -11,6 +11,7 @@ key (a bare pid, or a block carrying ``chain_family``) gets a 400 that names the
 new format — a stale client fails loudly, never silently.
 """
 
+import importlib.util
 import json
 import threading
 import time
@@ -32,13 +33,15 @@ from provider_simulator.listeners.ws import WsSubscriptions
 from provider_simulator.port_gate import PortGate
 from provider_simulator.resp_proxy import RespProxyRegistry
 
-_MODES = {"success", "error", "rate_limit", "down", "hang", "drop_connection", "port_closed"}
+_MODES = {"success", "error", "rate_limit", "down", "hang", "drop_connection", "port_closed", "http2_slow_down"}
 # A per-method override may not name "error" (error_stub and error say what the
 # error is) or "port_closed" (a port is closed for the whole provider).
-_PER_METHOD_MODES = _MODES - {"error", "port_closed"}
+_PER_METHOD_MODES = _MODES - {"error", "port_closed", "http2_slow_down"}
 # How long a call that closes or reopens a provider port waits for the port to
 # change before it answers with an error instead of a 200.
 _PORT_SETTLE_S = 5.0
+# What a port that did not reach its state is not, by the value of PortGate.wanted().
+_PORT_STATE_TEXT = {True: "accepting connections", False: "closed"}
 # What "port_closed" cannot be combined with: the fields that act on one request,
 # or on the reply to it, at an endpoint the block targets. Each is read only
 # while such a request is being served (fault_policy.resolve_mode and ladder,
@@ -75,6 +78,7 @@ _ENUMS = {
     "pause_at": _PAUSE_AT,
     "then_mode": _MODES,
     "logs_lag_mode": _LOGS_LAG_MODES,
+    "slow_down_style": {"rst_stream", "goaway"},
     "unknown_method_mode": {"null", "error"},
 }
 
@@ -400,6 +404,28 @@ def _an_error_text_a_grpc_status_cannot_carry(provider: object, scenario_updates
     return ""
 
 
+def _a_slow_down_style_no_endpoint_reads(provider: object, scenario_updates: dict) -> str:
+    """Refuse a ``slow_down_style`` other than the default for a block that reaches no gRPC endpoint.
+
+    Only a gRPC port reads the style, under ``mode="http2_slow_down"``. On a
+    block that reaches none, a chosen style would be stored, echoed and read by
+    nothing. The default is not refused: a client that sends every field on
+    every call sends it to every provider.
+    """
+    stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
+    effective = {**stored, **scenario_updates}
+    if effective.get("slow_down_style") in (None, "rst_stream") or _a_filter_scenario_config_refuses(effective):
+        return ""
+    endpoints = list(provider.endpoints)  # type: ignore[attr-defined]
+    if any(ep.transport == "http2" and fault_policy.targets(effective, ep) for ep in endpoints):
+        return ""
+    return (
+        f"slow_down_style={effective.get('slow_down_style')!r} cannot apply: only a gRPC endpoint "
+        f"('http2') reads it, and this block targets none (the provider serves "
+        f"{_endpoints_text(endpoints)}). It would be stored and read by nothing"
+    )
+
+
 def _an_invalid_json_no_endpoint_can_apply(provider: object, scenario_updates: dict) -> str:
     """Refuse ``corruption_mode="invalid_json"`` for a provider that has only
     gRPC endpoints.
@@ -607,6 +633,11 @@ def _a_graphql_field_no_endpoint_can_apply(provider: object, scenario_updates: d
     return ""
 
 
+# The modes that are a state of a port and not an answer to a request: the loop
+# of the port performs them, and no listener serves a request under them.
+_MODES_THAT_ARE_A_STATE_OF_THE_PORT = ("port_closed", "http2_slow_down")
+
+
 def _a_port_closed_that_cannot_happen(
     provider: object, scenario_updates: dict, port_gates: "dict[int, PortGate]"
 ) -> tuple[int, str]:
@@ -636,7 +667,8 @@ def _a_port_closed_that_cannot_happen(
     """
     stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
     effective = {**stored, **scenario_updates}
-    if effective.get("mode") != "port_closed":
+    mode = effective.get("mode")
+    if mode not in _MODES_THAT_ARE_A_STATE_OF_THE_PORT:
         return 200, ""
     if _a_filter_scenario_config_refuses(effective):
         return 200, ""
@@ -646,15 +678,28 @@ def _a_port_closed_that_cannot_happen(
     targeted = [ep for ep in endpoints if fault_policy.targets(effective, ep)]
     if not targeted:
         return 400, (
-            f"mode 'port_closed' targets no endpoint of this provider with "
+            f"mode {mode!r} targets no endpoint of this provider with "
             f"transports={effective.get('transports')!r} and ports={effective.get('ports')!r}; "
             f"it serves {serves}. A fault that closes nothing leaves the provider answering "
             "normally and the request would look like it had worked"
         )
+    not_grpc = sorted(ep.port for ep in targeted if ep.transport != "http2")
+    if mode == "http2_slow_down" and not_grpc:
+        return 400, (
+            f"mode 'http2_slow_down' cannot apply to port(s) {not_grpc}: only a gRPC endpoint "
+            f"('http2') can tell a caller to slow down in HTTP/2, and this provider serves {serves}. "
+            "Name the gRPC endpoint with transports=['http2'] or with ports"
+        )
+    if mode == "http2_slow_down" and importlib.util.find_spec("h2") is None:
+        return 409, (
+            "mode 'http2_slow_down' cannot apply: the package h2 is not installed in this simulator, "
+            "so there is no server that tells callers to slow down. The port would be left with no "
+            "server at all"
+        )
     no_listener = sorted(ep.port for ep in targeted if ep.port not in port_gates)
     if no_listener:
         return 409, (
-            f"mode 'port_closed' cannot close port(s) {no_listener}: this simulator runs no "
+            f"mode {mode!r} cannot change port(s) {no_listener}: this simulator runs no "
             "listener there (the listeners were never started, or grpcio is not installed for a "
             "gRPC port), so there is no server to stop"
         )
@@ -662,8 +707,8 @@ def _a_port_closed_that_cannot_happen(
         value = effective.get(field_name, unset)
         if value != unset:
             return 400, (
-                f"{field_name}={value!r} cannot apply with mode 'port_closed': {field_name} {does}, "
-                "and a closed port receives no request. port_closed is a state of the port, not a "
+                f"{field_name}={value!r} cannot apply with mode {mode!r}: {field_name} {does}, "
+                f"and a port in that mode serves no request. {mode} is a state of the port, not a "
                 f"fault on a request. Set {field_name} back to {unset!r}, or use a mode that answers"
             )
     return 200, ""
@@ -942,6 +987,7 @@ class ControlApi:
                 or _a_reply_encoding_that_cannot_apply(provider, scenario_updates)
                 or _status_details_too_large_to_arrive(provider, scenario_updates)
                 or _an_error_text_a_grpc_status_cannot_carry(provider, scenario_updates)
+                or _a_slow_down_style_no_endpoint_reads(provider, scenario_updates)
                 or _an_invalid_json_no_endpoint_can_apply(provider, scenario_updates)
                 or _an_invalid_proto_no_endpoint_can_apply(provider, scenario_updates)
                 or _a_graphql_field_no_endpoint_can_apply(provider, scenario_updates)
@@ -1014,7 +1060,7 @@ class ControlApi:
         for endpoint in provider.endpoints:  # type: ignore[attr-defined]
             gate = self.port_gates.get(endpoint.port)
             if gate is not None:
-                wishes.append((gate, not gate.wants_closed()))
+                wishes.append((gate, gate.wanted()))
         return wishes
 
     def _settle_ports(self, wishes: list) -> str:
@@ -1043,7 +1089,7 @@ class ControlApi:
             provider, port = gate.provider, gate.endpoint.port
             stuck.append(
                 f"pool {provider.pool.name!r} provider {provider.pid!r} port {port} is not "
-                f"{'accepting connections' if want_open else 'closed'}"
+                f"{_PORT_STATE_TEXT.get(want_open, 'telling callers to slow down (' + str(want_open) + ')')}"
             )
         if not stuck:
             return ""
@@ -1903,6 +1949,12 @@ def _bad_enum(field_name: str, value: object) -> str:
         )
     # then_mode="port_closed" is a mode name the caller got right and a place it
     # cannot go, so it gets its reason rather than the generic list.
+    if field_name == "then_mode" and value == "http2_slow_down":
+        return (
+            "then_mode 'http2_slow_down' is not accepted: then_mode is what a provider switches to "
+            "after it answered fail_first_n requests, and a port in that mode answers none. Set mode "
+            "'http2_slow_down' on the provider itself"
+        )
     if field_name == "then_mode" and value == "port_closed":
         return (
             "then_mode 'port_closed' is not accepted: then_mode is what a provider switches to "
