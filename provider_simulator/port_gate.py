@@ -46,6 +46,16 @@ from provider_simulator.domain.provider import Provider
 SLOWED = "slowed"
 
 
+def slowed(style: str) -> str:
+    """The state of a port that tells callers to slow down in ``style``.
+
+    The style is part of the state. A change of the style alone is then a change
+    of the state, so a control call asks the serve loop for a pass and waits for
+    it, as it does for a port that closes.
+    """
+    return f"{SLOWED}:{style}"
+
+
 class PortGate:
     def __init__(self, provider: Provider, endpoint: Endpoint, probe_host: str = "127.0.0.1") -> None:
         self.provider = provider
@@ -69,11 +79,12 @@ class PortGate:
 
     def wanted(self) -> "bool | str":
         """The state the scenario asks this port to be in: False is closed, True
-        is open and serving, and ``SLOWED`` is open and telling callers to slow
+        is open and serving, and ``slowed(style)`` is open and telling callers to slow
         down. ``end_pass`` reports with the same three values."""
         if self.wants_closed():
             return False
-        return SLOWED if self.wants_slow_down() else True
+        style = self.wants_slow_down()
+        return slowed(style) if style else True
 
     # ── the serve loop's side ────────────────────────────────────────────────
     def attach(self, wake: Callable[[], object]) -> None:
@@ -107,7 +118,7 @@ class PortGate:
     def last_report(self) -> "bool | str | None":
         """The state that the newest finished pass left the port in.
 
-        True is open, False is closed, and ``SLOWED`` is open and telling
+        True is open, False is closed, and ``slowed(style)`` is open and telling
         callers to slow down. None means that the gate has no
         report to trust. There are three causes. No pass has finished. Or a
         pass runs: it read the scenario before it finished, and it can still

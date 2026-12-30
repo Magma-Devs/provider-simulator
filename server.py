@@ -82,7 +82,8 @@ from provider_simulator.listeners import (
 )
 from provider_simulator.listeners.rest import allowed_verbs
 from provider_simulator.listeners.ws import Subscription, WsConnection, WsSubscriptions, event_message
-from provider_simulator.port_gate import SLOWED, PortGate
+from provider_simulator.port_gate import PortGate
+from provider_simulator.port_gate import slowed as slowed_state
 from provider_simulator.resp_control import RespControlApi
 from provider_simulator.resp_proxy import RespProxy
 
@@ -1439,7 +1440,7 @@ def _run_grpc_in_thread(grpc_listener, port: int, host: str, gate: PortGate) -> 
                 if str(exc) != last_error:
                     last_error = str(exc)
                     _log.warning("grpc provider on %s could not change its port state: %s", bind, exc)
-            gate.end_pass(seen, is_open=SLOWED if slowed is not None else server is not None)
+            gate.end_pass(seen, is_open=slowed_state(slowed[1]) if slowed is not None else server is not None)
             try:
                 await asyncio.wait_for(wake.wait(), timeout=_GRPC_PORT_POLL_S)
             except asyncio.TimeoutError:

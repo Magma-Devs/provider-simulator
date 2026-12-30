@@ -2080,3 +2080,13 @@ class TestGrpcHttp2SlowDown:
         status, body = _set_grpc(sim, "1", mode="success")
         assert status == 200, body
         assert _status_of(_call_get_latest_block, _GRPC_ADDRS["1"])[0] == grpc.StatusCode.OK
+
+    def test_a_change_of_the_style_alone_is_in_force_when_the_control_call_returns(self, sim):
+        """The style is part of the state of the port. A call that changes only
+        the style waits for the port, so the next call already gets the new frame."""
+        status, body = _set_grpc(sim, "1", mode="http2_slow_down")
+        assert status == 200, body
+        assert _answer_to_one_call_of_a_slowed_port(_GRPC_PORT_1)[0] == "RST_STREAM"
+        status, body = _set_grpc(sim, "1", slow_down_style="goaway")
+        assert status == 200, body
+        assert _answer_to_one_call_of_a_slowed_port(_GRPC_PORT_1) == ("GOAWAY", self._ENHANCE_YOUR_CALM)

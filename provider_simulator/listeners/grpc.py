@@ -450,7 +450,12 @@ async def start_slow_down_server(host: str | None, port: int, style: str):
                         writer.write(conn.data_to_send())
                         await writer.drain()
                         return
-                    conn.reset_stream(event.stream_id, error_code=_ENHANCE_YOUR_CALM)
+                    try:
+                        conn.reset_stream(event.stream_id, error_code=_ENHANCE_YOUR_CALM)
+                    except h2.exceptions.StreamClosedError:
+                        # The caller ended this call in the same bytes that started it.
+                        # The other calls of the connection still get their answer.
+                        continue
                 writer.write(conn.data_to_send())
                 await writer.drain()
         except (h2.exceptions.ProtocolError, ConnectionError, OSError):
