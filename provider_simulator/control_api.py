@@ -256,6 +256,112 @@ def _chosen_metadata_no_endpoint_can_send(provider: object, scenario_updates: di
     )
 
 
+# The modes under which no reply with a body goes out, so nothing could be
+# compressed: ``down`` sends a bodiless 503, ``hang`` and ``port_closed`` send
+# nothing, and ``drop_connection`` cuts the reply.
+_MODES_WITH_NO_BODY_TO_COMPRESS = ("down", "hang", "drop_connection", "port_closed")
+
+
+def _a_reply_encoding_that_cannot_apply(provider: object, scenario_updates: dict) -> str:
+    """Refuse ``reply_encoding="gzip"`` beside a setting that would defeat it.
+
+    Everything is read EFFECTIVELY, merged over what is already stored, for the
+    reason ``_a_pause_no_named_port_can_serve`` gives: a POST merges by field,
+    so gzip set in one call and the other setting in the next would slip past a
+    rule that read one request. Three settings defeat it:
+
+    - a mode that sends no body, when the mode after a ``fail_first_n`` window
+      sends none either. The value would be stored, echoed, and reach no reply;
+    - ``pause_at``. A held reply is one decision of this simulator, and the
+      compressed bytes of a body held part way are not a case a test asked for;
+    - a chosen ``Content-Encoding`` in ``reply_headers``. A chosen header
+      replaces the simulator's own header of that name, so the gzip bytes would
+      go out under another label.
+    """
+    stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
+    effective = {**stored, **scenario_updates}
+    if effective.get("reply_encoding") != "gzip":
+        return ""
+    # The modes that the provider can be in: its mode, and the mode after a
+    # fail_first_n window. gzip is refused only when none of them sends a body.
+    # With one that does, the replies of that mode are compressed, and a reply
+    # with no body names no coding.
+    modes = [effective.get("mode")]
+    if effective.get("fail_first_n"):
+        modes.append(effective.get("then_mode"))
+    if all(mode in _MODES_WITH_NO_BODY_TO_COMPRESS for mode in modes):
+        return (
+            f"reply_encoding='gzip' cannot apply with mode={modes[0]!r}"
+            + (f" and then_mode={modes[1]!r}" if len(modes) > 1 else "")
+            + ": no reply with a body would go out, so nothing would be compressed. Set "
+            "reply_encoding back to null, or use a mode that answers"
+        )
+    if effective.get("pause_at"):
+        return (
+            f"reply_encoding='gzip' cannot apply with pause_at={effective['pause_at']!r}: a held reply "
+            "is written in two parts, and this simulator sends a compressed body whole"
+        )
+    headers = effective.get("reply_headers")
+    if isinstance(headers, dict) and any(str(name).lower() == "content-encoding" for name in headers):
+        return (
+            "reply_encoding='gzip' cannot apply with a chosen Content-Encoding in reply_headers: "
+            "the simulator writes that header for the coding it applied, and the chosen one would replace it"
+        )
+    return ""
+
+
+# The most bytes of trailing metadata that a status with details may carry: the
+# details, the chosen trailers and the status text together. A gRPC library
+# refuses a share of the calls whose metadata is above 8,192 bytes, and it
+# counts the whole metadata, not the details alone. Measured with the Python
+# gRPC client: 8,473 bytes failed 1 call of 20, and 10,260 bytes failed 9 of 30.
+# The limit is half of that size, so a router's own metadata has room too.
+_STATUS_METADATA_MAX_BYTES = 4096
+# The bytes that one detail adds to the trailer beside its type name and its
+# value: the tags and the lengths of one ``google.protobuf.Any`` in a list.
+_BYTES_AROUND_ONE_DETAIL = 12
+
+
+def _status_details_too_large_to_arrive(provider: object, scenario_updates: dict) -> str:
+    """Refuse status details that a caller's gRPC library would drop for their size.
+
+    Everything is read EFFECTIVELY, merged over what is already stored: the
+    details, the chosen trailers and the status text can each come in another
+    call, and they share one limit. Details that are too large reach no caller,
+    or reach it in some calls only, and the call then ends with another status
+    than the one the history row names.
+    """
+    stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
+    effective = {**stored, **scenario_updates}
+    details = effective.get("reply_status_details")
+    if not details or not isinstance(details, list):
+        return ""
+    size = 0
+    for entry in details:
+        if not isinstance(entry, dict):
+            return ""  # ScenarioConfig refuses the shape, a few lines below the caller
+        type_url, value = entry.get("type_url"), entry.get("value_base64", "")
+        if not isinstance(type_url, str) or not isinstance(value, str):
+            return ""
+        # Three base64 characters of four are one byte each; padding makes the count a little high.
+        size += len(type_url.encode("utf-8", "replace")) + len(value) * 3 // 4 + _BYTES_AROUND_ONE_DETAIL
+    message = effective.get("error_message")
+    if isinstance(message, str):
+        # The text goes out as grpc-message and a second time inside the details.
+        size += 2 * len(message.encode("utf-8", "replace"))
+    trailers = effective.get("reply_trailers")
+    if isinstance(trailers, dict):
+        size += sum(len(str(name)) + len(str(value)) for name, value in trailers.items())
+    if size <= _STATUS_METADATA_MAX_BYTES:
+        return ""
+    return (
+        f"reply_status_details cannot apply: the details, the reply_trailers and the status text "
+        f"are about {size} bytes of trailing metadata together, and the limit is "
+        f"{_STATUS_METADATA_MAX_BYTES}. A gRPC library refuses calls whose metadata is too large, "
+        "so the details would not reach every caller"
+    )
+
+
 def _an_invalid_json_no_endpoint_can_apply(provider: object, scenario_updates: dict) -> str:
     """Refuse ``corruption_mode="invalid_json"`` for a provider that has only
     gRPC endpoints.
@@ -808,6 +914,8 @@ class ControlApi:
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_trailers")
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_status_details")
                 or _chosen_metadata_no_endpoint_can_send(provider, scenario_updates, "reply_encoding")
+                or _a_reply_encoding_that_cannot_apply(provider, scenario_updates)
+                or _status_details_too_large_to_arrive(provider, scenario_updates)
                 or _an_invalid_json_no_endpoint_can_apply(provider, scenario_updates)
                 or _an_invalid_proto_no_endpoint_can_apply(provider, scenario_updates)
                 or _a_graphql_field_no_endpoint_can_apply(provider, scenario_updates)
