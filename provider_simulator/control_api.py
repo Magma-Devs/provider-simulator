@@ -29,16 +29,18 @@ from provider_simulator.domain.endpoint import INTERFACES, TRANSPORTS
 from provider_simulator.domain.registry import Registry
 from provider_simulator.domain.router_headers import ROUTER_HEADER_FAMILIES
 from provider_simulator.listeners.ws import WsSubscriptions
-from provider_simulator.port_gate import PortGate
+from provider_simulator.port_gate import SLOWED, PortGate
 from provider_simulator.resp_proxy import RespProxyRegistry
 
-_MODES = {"success", "error", "rate_limit", "down", "hang", "drop_connection", "port_closed"}
+_MODES = {"success", "error", "rate_limit", "down", "hang", "drop_connection", "port_closed", "http2_slow_down"}
 # A per-method override may not name "error" (error_stub and error say what the
 # error is) or "port_closed" (a port is closed for the whole provider).
-_PER_METHOD_MODES = _MODES - {"error", "port_closed"}
+_PER_METHOD_MODES = _MODES - {"error", "port_closed", "http2_slow_down"}
 # How long a call that closes or reopens a provider port waits for the port to
 # change before it answers with an error instead of a 200.
 _PORT_SETTLE_S = 5.0
+# What a port that did not reach its state is not, by the value of PortGate.wanted().
+_PORT_STATE_TEXT = {True: "accepting connections", False: "closed", SLOWED: "telling callers to slow down"}
 # What "port_closed" cannot be combined with: the fields that act on one request,
 # or on the reply to it, at an endpoint the block targets. Each is read only
 # while such a request is being served (fault_policy.resolve_mode and ladder,
@@ -75,6 +77,7 @@ _ENUMS = {
     "pause_at": _PAUSE_AT,
     "then_mode": _MODES,
     "logs_lag_mode": _LOGS_LAG_MODES,
+    "slow_down_style": {"rst_stream", "goaway"},
     "unknown_method_mode": {"null", "error"},
 }
 
@@ -460,6 +463,11 @@ def _a_graphql_field_no_endpoint_can_apply(provider: object, scenario_updates: d
     return ""
 
 
+# The modes that are a state of a port and not an answer to a request: the loop
+# of the port performs them, and no listener serves a request under them.
+_MODES_THAT_ARE_A_STATE_OF_THE_PORT = ("port_closed", "http2_slow_down")
+
+
 def _a_port_closed_that_cannot_happen(
     provider: object, scenario_updates: dict, port_gates: "dict[int, PortGate]"
 ) -> tuple[int, str]:
@@ -489,7 +497,8 @@ def _a_port_closed_that_cannot_happen(
     """
     stored = provider.scenario.snapshot()  # type: ignore[attr-defined]
     effective = {**stored, **scenario_updates}
-    if effective.get("mode") != "port_closed":
+    mode = effective.get("mode")
+    if mode not in _MODES_THAT_ARE_A_STATE_OF_THE_PORT:
         return 200, ""
     if _a_filter_scenario_config_refuses(effective):
         return 200, ""
@@ -499,15 +508,22 @@ def _a_port_closed_that_cannot_happen(
     targeted = [ep for ep in endpoints if fault_policy.targets(effective, ep)]
     if not targeted:
         return 400, (
-            f"mode 'port_closed' targets no endpoint of this provider with "
+            f"mode {mode!r} targets no endpoint of this provider with "
             f"transports={effective.get('transports')!r} and ports={effective.get('ports')!r}; "
             f"it serves {serves}. A fault that closes nothing leaves the provider answering "
             "normally and the request would look like it had worked"
         )
+    not_grpc = sorted(ep.port for ep in targeted if ep.transport != "http2")
+    if mode == "http2_slow_down" and not_grpc:
+        return 400, (
+            f"mode 'http2_slow_down' cannot apply to port(s) {not_grpc}: only a gRPC endpoint "
+            f"('http2') can tell a caller to slow down in HTTP/2, and this provider serves {serves}. "
+            "Name the gRPC endpoint with transports=['http2'] or with ports"
+        )
     no_listener = sorted(ep.port for ep in targeted if ep.port not in port_gates)
     if no_listener:
         return 409, (
-            f"mode 'port_closed' cannot close port(s) {no_listener}: this simulator runs no "
+            f"mode {mode!r} cannot change port(s) {no_listener}: this simulator runs no "
             "listener there (the listeners were never started, or grpcio is not installed for a "
             "gRPC port), so there is no server to stop"
         )
@@ -515,8 +531,8 @@ def _a_port_closed_that_cannot_happen(
         value = effective.get(field_name, unset)
         if value != unset:
             return 400, (
-                f"{field_name}={value!r} cannot apply with mode 'port_closed': {field_name} {does}, "
-                "and a closed port receives no request. port_closed is a state of the port, not a "
+                f"{field_name}={value!r} cannot apply with mode {mode!r}: {field_name} {does}, "
+                f"and a port in that mode serves no request. {mode} is a state of the port, not a "
                 f"fault on a request. Set {field_name} back to {unset!r}, or use a mode that answers"
             )
     return 200, ""
@@ -864,7 +880,7 @@ class ControlApi:
         for endpoint in provider.endpoints:  # type: ignore[attr-defined]
             gate = self.port_gates.get(endpoint.port)
             if gate is not None:
-                wishes.append((gate, not gate.wants_closed()))
+                wishes.append((gate, gate.wanted()))
         return wishes
 
     def _settle_ports(self, wishes: list) -> str:
@@ -893,7 +909,7 @@ class ControlApi:
             provider, port = gate.provider, gate.endpoint.port
             stuck.append(
                 f"pool {provider.pool.name!r} provider {provider.pid!r} port {port} is not "
-                f"{'accepting connections' if want_open else 'closed'}"
+                f"{_PORT_STATE_TEXT[want_open]}"
             )
         if not stuck:
             return ""

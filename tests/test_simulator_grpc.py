@@ -2024,3 +2024,59 @@ class TestGrpcStatusDetails:
         code, _, trailer = _metadata_of_one_call(_GRPC_ADDRS["1"])
         assert code == grpc.StatusCode.OK
         assert "grpc-status-details-bin" not in trailer, trailer
+
+
+def _answer_to_one_call_of_a_slowed_port(port: int, timeout: float = 5.0) -> tuple[str, int]:
+    """Send one unary gRPC call as HTTP/2 frames. Return the frame that ended it
+    and the HTTP/2 error code in that frame: ("RST_STREAM", code) for the stream
+    of the call, or ("GOAWAY", code) for the connection."""
+    path = _GET_LATEST_BLOCK_PATH.encode()
+    pairs = ((b":method", b"POST"), (b":scheme", b"http"), (b":path", path), (b":authority", b"sim"))
+    request_headers = b"".join(_h2_header(name, value) for name, value in pairs)
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.sendall(
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+            + _h2_frame(_H2_SETTINGS, 0, 0)
+            + _h2_frame(_H2_HEADERS, _H2_END_HEADERS, 1, request_headers)
+            + _h2_frame(_H2_DATA, _H2_END_STREAM, 1, b"\x00\x00\x00\x00\x00")
+        )
+        buffer = b""
+        while True:
+            while len(buffer) < 9 or len(buffer) < 9 + int.from_bytes(buffer[:3], "big"):
+                chunk = sock.recv(65536)
+                if not chunk:
+                    return "CONNECTION CLOSED", -1
+                buffer += chunk
+            length = int.from_bytes(buffer[:3], "big")
+            kind, stream = buffer[3], int.from_bytes(buffer[5:9], "big") & 0x7FFFFFFF
+            payload, buffer = buffer[9 : 9 + length], buffer[9 + length :]
+            if kind == _H2_RST_STREAM and stream == 1:
+                return "RST_STREAM", int.from_bytes(payload[:4], "big")
+            if kind == 7:  # GOAWAY: the last stream id, then the error code
+                return "GOAWAY", int.from_bytes(payload[4:8], "big")
+
+
+class TestGrpcHttp2SlowDown:
+    """``mode="http2_slow_down"`` makes a gRPC port tell each caller to slow down
+    in HTTP/2 itself: the error code ENHANCE_YOUR_CALM (11), in a RST_STREAM of the
+    call or in a GOAWAY of the connection. No gRPC status goes out. A real node
+    behind a proxy answers this way when a caller sends too much."""
+
+    _ENHANCE_YOUR_CALM = 11
+
+    @pytest.mark.parametrize("style, frame", [("rst_stream", "RST_STREAM"), ("goaway", "GOAWAY")])
+    def test_a_call_to_a_slowed_port_is_cut_with_enhance_your_calm(self, sim, style, frame):
+        status, body = _set_grpc(sim, "1", mode="http2_slow_down", slow_down_style=style)
+        assert status == 200, body
+        assert _answer_to_one_call_of_a_slowed_port(_GRPC_PORT_1) == (frame, self._ENHANCE_YOUR_CALM)
+        # The mode is a state of the port, as port_closed is: it stores no history row.
+        assert _rows(sim) == []
+
+    def test_the_port_serves_calls_again_when_the_mode_is_gone(self, sim):
+        status, body = _set_grpc(sim, "1", mode="http2_slow_down")
+        assert status == 200, body
+        code, _ = _status_of(_call_get_latest_block, _GRPC_ADDRS["1"])
+        assert code != grpc.StatusCode.OK, "the slowed port must not answer the call"
+        status, body = _set_grpc(sim, "1", mode="success")
+        assert status == 200, body
+        assert _status_of(_call_get_latest_block, _GRPC_ADDRS["1"])[0] == grpc.StatusCode.OK

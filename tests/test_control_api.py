@@ -2186,3 +2186,17 @@ def test_a_reply_setting_on_a_block_that_reaches_no_endpoint_that_writes_it_is_4
     assert key in resp["error"] and f"{field_name} cannot apply" in resp["error"], resp
     _, scen = api.get_scenario()
     assert scen["providers"][key][field_name] is None
+
+
+# ── mode http2_slow_down where it could not happen ───────────────────────────
+
+
+def test_a_slow_down_of_a_port_that_is_not_grpc_is_400():
+    """The mode puts another server on a gRPC port. A block that reaches a port
+    of another kind would be stored and would change nothing."""
+    api = _api()
+    st, resp = api.apply_scenario({"providers": {"eth-sim:1": {"mode": "http2_slow_down"}}})
+    assert st == 400, f"a slow-down that cannot happen must be refused, got {st}: {resp}"
+    assert "eth-sim:1" in resp["error"] and "only a gRPC endpoint" in resp["error"], resp
+    _, scen = api.get_scenario()
+    assert scen["providers"]["eth-sim:1"]["mode"] == "success"

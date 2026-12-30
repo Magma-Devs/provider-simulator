@@ -403,6 +403,73 @@ def status_details_metadata(status: GrpcStatus, details: tuple) -> tuple:
     )
 
 
+# The HTTP/2 error code a server sends to tell a caller to slow down.
+_ENHANCE_YOUR_CALM = 0xB
+
+
+async def start_slow_down_server(host: str | None, port: int, style: str):
+    """Serve ``port`` with a server that tells each gRPC caller to slow down in HTTP/2.
+
+    It is what ``mode="http2_slow_down"`` puts in the place of the gRPC server
+    of a port. It answers the HTTP/2 handshake, and each call that arrives gets
+    the error code ENHANCE_YOUR_CALM and no gRPC status: with ``style``
+    "rst_stream" in a RST_STREAM of the call, and with "goaway" in a GOAWAY
+    with the text ``too_many_pings``, after which the connection is closed.
+
+    Returns ``(server, close)``. ``await close()`` stops the listening and ends
+    every open connection, so the gRPC server can take the port again.
+    """
+    import asyncio
+
+    import h2.config
+    import h2.connection
+    import h2.events
+    import h2.exceptions
+
+    writers: set = set()
+
+    async def _connection(reader, writer) -> None:
+        writers.add(writer)
+        conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False))
+        conn.initiate_connection()
+        try:
+            writer.write(conn.data_to_send())
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    return
+                for event in conn.receive_data(data):
+                    if not isinstance(event, h2.events.RequestReceived):
+                        continue
+                    if style == "goaway":
+                        conn.close_connection(
+                            error_code=_ENHANCE_YOUR_CALM,
+                            additional_data=b"too_many_pings",
+                            last_stream_id=event.stream_id,
+                        )
+                        writer.write(conn.data_to_send())
+                        await writer.drain()
+                        return
+                    conn.reset_stream(event.stream_id, error_code=_ENHANCE_YOUR_CALM)
+                writer.write(conn.data_to_send())
+                await writer.drain()
+        except (h2.exceptions.ProtocolError, ConnectionError, OSError):
+            return
+        finally:
+            writers.discard(writer)
+            writer.close()
+
+    server = await asyncio.start_server(_connection, host, port)
+
+    async def close() -> None:
+        server.close()
+        for writer in list(writers):
+            writer.close()
+        await server.wait_closed()
+
+    return server, close
+
+
 # ── The servicers ─────────────────────────────────────────────────────────────
 
 

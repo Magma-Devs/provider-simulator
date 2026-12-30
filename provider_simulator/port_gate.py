@@ -40,6 +40,11 @@ from provider_simulator import fault_policy
 from provider_simulator.domain.endpoint import Endpoint
 from provider_simulator.domain.provider import Provider
 
+# The third state of a port, beside open (True) and closed (False): a gRPC port
+# under ``mode="http2_slow_down"``. It accepts connections, and it answers each
+# call with the HTTP/2 error code ENHANCE_YOUR_CALM.
+SLOWED = "slowed"
+
 
 class PortGate:
     def __init__(self, provider: Provider, endpoint: Endpoint, probe_host: str = "127.0.0.1") -> None:
@@ -49,7 +54,7 @@ class PortGate:
         self._cond = threading.Condition()
         self._asked = 0  # passes asked for so far
         self._done = 0  # the newest ask a FINISHED pass had already seen
-        self._open = False  # no server until the first pass starts one
+        self._open: bool | str = False  # no server until the first pass starts one
         self._reported = False  # no pass has finished
         self._in_pass = False  # a pass began, and it did not end
         self._wake: Callable[[], object] | None = None
@@ -57,6 +62,18 @@ class PortGate:
     def wants_closed(self) -> bool:
         """Does the provider's scenario close this port, at the time of the call?"""
         return fault_policy.port_closed(self.provider.scenario.snapshot(), self.endpoint)
+
+    def wants_slow_down(self) -> str | None:
+        """The style of the HTTP/2 slow-down the scenario puts on this port, or None."""
+        return fault_policy.slow_down(self.provider.scenario.snapshot(), self.endpoint)
+
+    def wanted(self) -> "bool | str":
+        """The state the scenario asks this port to be in: False is closed, True
+        is open and serving, and ``SLOWED`` is open and telling callers to slow
+        down. ``end_pass`` reports with the same three values."""
+        if self.wants_closed():
+            return False
+        return SLOWED if self.wants_slow_down() else True
 
     # ── the serve loop's side ────────────────────────────────────────────────
     def attach(self, wake: Callable[[], object]) -> None:
@@ -78,7 +95,7 @@ class PortGate:
             self._in_pass = True
             return self._asked
 
-    def end_pass(self, seen: int, is_open: bool) -> None:
+    def end_pass(self, seen: int, is_open: "bool | str") -> None:
         with self._cond:
             self._done = max(self._done, seen)
             self._open = is_open
@@ -87,10 +104,11 @@ class PortGate:
             self._cond.notify_all()
 
     # ── the control API's side ───────────────────────────────────────────────
-    def last_report(self) -> bool | None:
+    def last_report(self) -> "bool | str | None":
         """The state that the newest finished pass left the port in.
 
-        True is open and False is closed. None means that the gate has no
+        True is open, False is closed, and ``SLOWED`` is open and telling
+        callers to slow down. None means that the gate has no
         report to trust. There are three causes. No pass has finished. Or a
         pass runs: it read the scenario before it finished, and it can still
         move the port. Or an ask has no answer yet: no pass that began after
@@ -119,7 +137,7 @@ class PortGate:
                 pass
         return ticket
 
-    def wait(self, ticket: int, want_open: bool, timeout_s: float) -> bool:
+    def wait(self, ticket: int, want_open: "bool | str", timeout_s: float) -> bool:
         """Block until a pass newer than ``ticket`` left the port as wanted.
 
         True only when the port is MEASURED in that state: after the serve loop
@@ -129,7 +147,7 @@ class PortGate:
         """
         with self._cond:
             reached = self._cond.wait_for(lambda: self._done >= ticket and self._open == want_open, timeout_s)
-        return reached and self.accepts() == want_open
+        return reached and self.accepts() == bool(want_open)
 
     def accepts(self) -> bool:
         """Does a new TCP connection to the port succeed?"""

@@ -109,6 +109,20 @@ def port_closed(scenario: dict, endpoint: Endpoint) -> bool:
     return scenario.get("mode") == "port_closed" and targets(scenario, endpoint)
 
 
+def slow_down(scenario: dict, endpoint: Endpoint) -> str | None:
+    """The style of the HTTP/2 slow-down that this scenario block puts on this endpoint's port, or None.
+
+    ``http2_slow_down`` is a state of a gRPC port, as ``port_closed`` is: the
+    loop of the port reads this function and serves the port with a server that
+    answers each call with the HTTP/2 error code ENHANCE_YOUR_CALM, in the style
+    of ``slow_down_style``. It honours the ``transports`` and ``ports`` filters
+    through ``targets``. Only a gRPC endpoint ('http2') can be slowed this way.
+    """
+    if scenario.get("mode") == "http2_slow_down" and endpoint.transport == "http2" and targets(scenario, endpoint):
+        return str(scenario.get("slow_down_style") or "rst_stream")
+    return None
+
+
 def resolve_mode(scenario: dict, endpoint: Endpoint, provider: Provider) -> tuple[bool, str]:
     """Apply the transports filter and the fail_first_n window; return
     ``(targeted, effective_mode)``.

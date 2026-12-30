@@ -15,3 +15,6 @@ protobuf>=5.27,<7
 googleapis-common-protos>=1.60,<2
 # The simulator reads the root fields of a GraphQL request with this library. It is pure Python and is imported only when a request is read.
 graphql-core>=3.2,<3.3
+# The HTTP/2 server that mode="http2_slow_down" puts on a gRPC port: it answers
+# each call with the error code ENHANCE_YOUR_CALM.
+h2>=4.1,<5
