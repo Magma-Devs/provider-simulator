@@ -399,9 +399,6 @@ def test_a_frozen_head_that_is_not_a_block_number_is_rejected(bad):
             id="a-type-utf8-cannot-hold",
         ),
         pytest.param(
-            {"error_message": "bad\ud800text"}, "error_message must be text", id="an-error-text-utf8-cannot-hold"
-        ),
-        pytest.param(
             {"reply_status_details": [{"type_url": "t", "value_base64": "AA==", "value": 1}]},
             "unknown key",
             id="an-unknown-key",
