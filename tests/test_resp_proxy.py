@@ -444,6 +444,11 @@ _RESTORE_MUST_WAIT_SECONDS = 0.5
 # which is a delivery budget for a 4 MB cache reply and not a number a test
 # should sit through. Only the WAIT changes; the ordering under test does not.
 _SHORT_SEND_DEADLINE = 2.0
+# How long one write must have been running before ``_stuck_delivery`` calls it
+# stuck. A write that fits the socket buffers ends in microseconds, and the
+# blocked one runs until the send deadline above, so this leaves each test most
+# of that deadline to work in.
+_STUCK_AFTER_SECONDS = 0.2
 
 
 class _RecordingSocket:
@@ -463,19 +468,33 @@ class _RecordingSocket:
         self._lock = threading.Lock()
         self.started = 0
         self.finished = 0
+        # When the write that is running now began. None while none runs. One
+        # connection thread writes, so one write runs at a time.
+        self._began: float | None = None
 
-    def sendall(self, data):  # noqa: ANN001, ANN201 - mirrors socket.sendall
+    def sendall(self, data, _hold_seconds: float = 0.0):  # noqa: ANN001, ANN201 - mirrors socket.sendall
+        """``_hold_seconds`` keeps the write running that long before it sends.
+        Only the test of ``_stuck_delivery`` uses it."""
         with self._lock:
             self.started += 1
+            self._began = time.monotonic()
         try:
+            if _hold_seconds:
+                time.sleep(_hold_seconds)
             return self._wrapped.sendall(data)
         finally:
             with self._lock:
                 self.finished += 1
+                self._began = None
 
     def in_flight(self) -> int:
         with self._lock:
             return self.started - self.finished
+
+    def stuck_for(self) -> float:
+        """How long the write that is running now has been running, in seconds. 0.0 when none runs."""
+        with self._lock:
+            return 0.0 if self._began is None else time.monotonic() - self._began
 
     def __getattr__(self, name):  # noqa: ANN001, ANN204 - pass the rest through
         return getattr(self._wrapped, name)
@@ -548,7 +567,14 @@ def _stuck_delivery(monkeypatch):
     baseline = time.monotonic() - started
 
     client_side.sendall(b"*1\r\n$4\r\nPING\r\n")
-    _wait_until(lambda: recorder.in_flight() > 0, "the delivery never started")
+    # Wait for a write that is STUCK, not for a write that is running. The reply
+    # goes out in several writes, and on Linux the first one or two fit the
+    # socket buffers and finish in microseconds. A helper that returned on one
+    # of those handed back a delivery that was over a moment later: a cut-off
+    # then had nothing to wait for, and the test that needs a waiting cut-off
+    # failed for its own setup. A write that has been running this long is the
+    # one the client's full buffer blocks.
+    _wait_until(lambda: recorder.stuck_for() >= _STUCK_AFTER_SECONDS, "no write of the delivery got stuck")
 
     def close() -> None:
         client_side.close()
@@ -1082,3 +1108,37 @@ def test_zero_turns_the_reclaimer_off(store):
         conn.close()
     finally:
         runner.stop()
+
+
+def test_the_stuck_delivery_helper_does_not_return_on_a_write_that_finishes(monkeypatch):
+    """``_stuck_delivery`` must hand back a delivery that cannot finish.
+
+    A reply goes out in several writes. On Linux the first one or two fit the
+    socket buffers and finish, and only a later one blocks. A helper that
+    returns as soon as ANY write is running can return on one that finishes a
+    moment later. A cut-off then has nothing to wait for and answers at once,
+    and each test that needs a waiting cut-off fails for its own setup.
+
+    Here the first write is made slow and then finishes, on every system. The
+    helper must not return on it: when it returns, that write is over.
+    """
+    real = _RecordingSocket.sendall
+    calls = {"n": 0}
+
+    def a_slow_first_write_that_finishes(self, data):  # noqa: ANN001, ANN202 - mirrors sendall
+        calls["n"] += 1
+        if calls["n"] > 1:
+            return real(self, data)
+        # One byte always fits, so this write ends. Nobody reads the client side.
+        return real(self, data[:1], _hold_seconds=0.05)
+
+    monkeypatch.setattr(_RecordingSocket, "sendall", a_slow_first_write_that_finishes)
+    proxy, recorder, close, _ = _stuck_delivery(monkeypatch)
+    try:
+        assert recorder.finished >= 1, (
+            "the helper returned while the first write was still running, and that write "
+            "finishes: the delivery it handed back is not stuck"
+        )
+        assert recorder.in_flight() == 1, "the helper must hand back one write that is still running"
+    finally:
+        close()
